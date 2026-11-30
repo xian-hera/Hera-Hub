@@ -170,11 +170,16 @@ async function writeCapMetafields(list) {
   // Storefront copy (custom.employee_cap_balance) — after the Function's own
   // metafield, in its own calls: a problem here (e.g. the definition changed
   // in the admin) is logged and never stops the discount's data.
+  // Returns { balanceError } so Refresh can show it (2026-11-30).
+  let balanceError = null;
   try {
-    await writeBalanceMetafields(rows);
+    const n = await writeBalanceMetafields(rows);
+    console.log(`[employee discount] custom.employee_cap_balance written for ${n} customer(s)`);
   } catch (e) {
+    balanceError = e.message;
     console.error('[employee discount] custom.employee_cap_balance write failed:', e.message);
   }
+  return { balanceError };
 }
 
 // Clear custom.employee_cap_balance (2026-11-30, Hera): when someone stops
@@ -202,6 +207,7 @@ const shortSeason = (season) => {
 
 // custom.employee_cap_balance = { season: "S4", amount: 580 } (amount rounded to cents).
 async function writeBalanceMetafields(rows) {
+  let written = 0;
   for (let i = 0; i < rows.length; i += 25) {
     const metafields = rows.slice(i, i + 25).map(x => ({
       ownerId: `gid://shopify/Customer/${x.customerId}`,
@@ -213,7 +219,9 @@ async function writeBalanceMetafields(rows) {
     }`, { m: metafields });
     const err = userErrorText(d.metafieldsSet);
     if (err) throw new Error(err);
+    written += ((d.metafieldsSet && d.metafieldsSet.metafields) || []).length;
   }
+  return written;
 }
 
 module.exports = {

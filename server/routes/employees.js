@@ -648,8 +648,16 @@ router.post('/refresh', async (req, res) => {
     // Employee Discount: the discount Function reads each employee's spend
     // from her customer metafield (2026-11-12).
     let warning = null;
-    try { await ED.writeCapMetafields(capRows); }
+    try {
+      const r = await ED.writeCapMetafields(capRows);
+      // storefront copy (custom.employee_cap_balance) failed → show it too (2026-11-30)
+      if (r && r.balanceError) warning = `Spend refreshed, but custom.employee_cap_balance could not be written: ${r.balanceError}`;
+    }
     catch (e) { warning = `Spend refreshed, but it could not be sent to Shopify for the discount: ${e.message}`; }
+    console.log(`[employees] refresh: ${employees.length} active employee(s), ${capRows.length} sent to Shopify`);
+    if (employees.length && capRows.length < employees.length && !warning) {
+      warning = `Spend could not be counted for ${employees.length - capRows.length} of ${employees.length} employees (see the server log); their Shopify metafields were not updated.`;
+    }
     // Archived employees: make sure the storefront cap metafield is empty
     // (also cleans up anyone archived before 2026-11-30).
     try {
