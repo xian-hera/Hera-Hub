@@ -380,10 +380,27 @@ function BuyerPOCommitLater() {
       // Store counted with at least one line item whose count differs from
       // the invoice qty → red pill with a white "!" right of the green one
       // (2026-10-22, Hera). A fully matching count keeps the green pill alone.
+      // Store counted + the store left a note (PO note or any line note) →
+      // round orange badge with an italic "i" after the pill, same orange as
+      // the archived "Store Note" pill (2026-11-30, Hera).
+      const lineNotes = Number(inv.line_note_count || 0);
+      const noteBadge = inv.status === 'store_counted' && (!!inv.has_manager_note || lineNotes > 0) ? (
+        <span
+          title={[inv.has_manager_note ? 'PO note from the store' : null, lineNotes > 0 ? `${lineNotes} line note(s)` : null].filter(Boolean).join(' + ')}
+          aria-label="Has a store note"
+          style={{
+            display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+            width: 20, height: 20, borderRadius: '50%', boxSizing: 'border-box', flex: '0 0 auto',
+            background: '#ffd6a4', color: '#000', fontSize: 13, fontWeight: 700,
+            fontStyle: 'italic', fontFamily: 'Georgia, serif', lineHeight: 1,
+          }}
+        >i</span>
+      ) : null;
       if (inv.status === 'store_counted' && Number(inv.count_mismatch_count || 0) > 0) {
         return (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' }}>
             <Badge tone={p.tone}>{p.label}</Badge>
+            {noteBadge}
             <span
               title={`${inv.count_mismatch_count} line item(s) counted differently from the invoice`}
               style={{
@@ -392,6 +409,14 @@ function BuyerPOCommitLater() {
                 background: '#e51c00', color: '#fff', fontSize: 13, fontWeight: 700, lineHeight: 1,
               }}
             >!</span>
+          </span>
+        );
+      }
+      if (noteBadge) {
+        return (
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' }}>
+            <Badge tone={p.tone}>{p.label}</Badge>
+            {noteBadge}
           </span>
         );
       }
