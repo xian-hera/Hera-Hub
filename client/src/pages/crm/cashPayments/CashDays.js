@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import { Badge, Tooltip } from '@shopify/polaris';
 import { LocPill } from '../../warehouse/whShared';
 import { Fit, Amt, DiffText, AmountInput, Checkbox, linkBtn, useRowNotes, NoteModal } from './CashTable';
@@ -27,6 +27,7 @@ const HEAD_PILL = { display: 'inline-block', padding: '2px 10px', borderRadius: 
 const HEAD = { fontSize: 12, fontWeight: 450, color: SUBDUED, whiteSpace: 'nowrap' };
 const CELL = { fontSize: 13, color: '#303030', minWidth: 0, overflow: 'hidden' };
 const LINE_H = 32;
+const NOTE_LINE = 16; // note text line height (px)
 
 // Inner columns of the two amount boxes (px). Header and every line share them.
 const MAIN_COLS = '40px 76px 56px 100px 56px 80px'; // D-no · Expected · Diff · StoreCounted · Diff · Counted
@@ -73,46 +74,83 @@ function DateBox({ row, currentYear, showLocation }) {
   );
 }
 
-// Status pill. Collect: Pending / Collected / Deposited (+ deposit day under it).
-// Audit: Pending / Not deposited / Deposited.
-function Status({ row, mode }) {
+// Status pill. Collect: Pending / Collected / Deposited. Audit: Pending /
+// Not deposited / Deposited. (Deposit cards: none.)
+function StatusPill({ row, mode }) {
   if (mode === 'deposit') return null;
-  if (row.status === 'deposited') {
-    return (
-      <span style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'flex-end', gap: 2 }}>
-        <Badge tone="success">Deposited</Badge>
-        {row.depositedAt && (
-          <Tooltip content={row.deposit || ''} preferredPosition="below">
-            <span style={{ fontSize: 11, color: SUBDUED, cursor: 'default' }}>{depositDay(row.depositedAt)}</span>
-          </Tooltip>
-        )}
-      </span>
-    );
-  }
-  if (row.status === 'pending') return <span style={{ whiteSpace: 'nowrap' }}><Badge tone="attention">Pending</Badge></span>;
+  let pill;
+  if (row.status === 'deposited') pill = <Badge tone="success">Deposited</Badge>;
+  else if (row.status === 'pending') pill = <Badge tone="attention">Pending</Badge>;
+  else pill = mode === 'audit' ? <Badge tone="warning">Not deposited</Badge> : <Badge tone="info">Collected</Badge>;
+  return <span style={{ whiteSpace: 'nowrap', flex: 'none' }}>{pill}</span>;
+}
+
+// The note body: as many lines as fit in the box, the last cut with "…";
+// when cut, hovering shows the whole note (2026-11-30, Hera).
+function NoteBody({ note }) {
+  const outer = useRef(null);
+  const inner = useRef(null);
+  const [lines, setLines] = useState(0);
+  const [cut, setCut] = useState(false);
+  useLayoutEffect(() => {
+    const box = outer.current;
+    if (!box) return undefined;
+    const measure = () => {
+      const n = Math.max(1, Math.floor(box.clientHeight / NOTE_LINE));
+      setLines(n);
+      const el = inner.current;
+      if (el) setCut(el.scrollHeight > n * NOTE_LINE + 1);
+    };
+    measure();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    if (ro) ro.observe(box);
+    return () => { if (ro) ro.disconnect(); };
+  }, [note]);
+  const text = (
+    <div ref={inner} style={{
+      fontSize: 12, lineHeight: `${NOTE_LINE}px`, whiteSpace: 'pre-wrap', wordBreak: 'break-word', cursor: cut ? 'default' : undefined,
+      ...(lines ? { display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: lines, overflow: 'hidden' } : null),
+    }}>{note}</div>
+  );
   return (
-    <span style={{ whiteSpace: 'nowrap' }}>
-      {mode === 'audit' ? <Badge tone="warning">Not deposited</Badge> : <Badge tone="info">Collected</Badge>}
-    </span>
+    <div ref={outer} style={{ flex: '1 1 auto', minHeight: NOTE_LINE, overflow: 'hidden' }}>
+      {cut ? <Tooltip content={<div style={{ whiteSpace: 'pre-wrap', maxWidth: 320 }}>{note}</div>} preferredPosition="above">{text}</Tooltip> : text}
+    </div>
   );
 }
 
+// Note / status box (2026-11-30, Hera — fixed places):
+//   line 1: status pill (left) · deposit day, when deposited (right)
+//   line 2: "Add note" / "Edit note" (left) · × Delete note, when there is a note (right)
+//   line 3 on: the note, cut to the box height ("…", whole note on hover).
+// The box takes the height of its day block; a long note never makes it taller.
 function NoteBox({ row, mode, notes }) {
+  const dateText = row.status === 'deposited' && row.depositedAt ? depositDay(row.depositedAt) : '';
   return (
-    <div style={{ ...BOX, gridRow: 'span 2', padding: '8px 8px', display: 'flex', flexDirection: 'column', gap: 6 }}>
-      {/* wraps (status under "Add note") when the box is too narrow for both */}
-      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap', rowGap: 4 }}>
-        <button type="button" style={{ ...linkBtn('#005bd3'), fontSize: 13, whiteSpace: 'nowrap' }} onClick={() => notes.edit(row)}>
-          {row.note ? 'Edit' : 'Add note'}
-        </button>
-        <Status row={row} mode={mode} />
-      </div>
-      {row.note && (
-        <div style={{ fontSize: 12, lineHeight: '16px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-          {row.note}
-          <button type="button" aria-label="Delete note" title="Delete note" style={{ ...linkBtn(RED), fontSize: 15, lineHeight: '16px', marginLeft: 6 }} onClick={() => notes.del(row)}>×</button>
+    <div style={{ ...BOX, gridRow: 'span 2', padding: 0, position: 'relative', minHeight: 64 }}>
+      <div style={{ position: 'absolute', inset: 0, padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+        {mode !== 'deposit' && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, minHeight: 20 }}>
+            <StatusPill row={row} mode={mode} />
+            {dateText && (
+              <Tooltip content={row.deposit || ''} preferredPosition="above">
+                <span style={{ fontSize: 12, color: SUBDUED, cursor: 'default', whiteSpace: 'nowrap' }}>{dateText}</span>
+              </Tooltip>
+            )}
+          </div>
+        )}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+          <button type="button" style={{ ...linkBtn('#005bd3'), fontSize: 13, whiteSpace: 'nowrap' }} onClick={() => notes.edit(row)}>
+            {row.note ? 'Edit note' : 'Add note'}
+          </button>
+          {row.note && (
+            <Tooltip content="Delete note" preferredPosition="above">
+              <button type="button" aria-label="Delete note" style={{ ...linkBtn(RED), fontSize: 16, lineHeight: '16px' }} onClick={() => notes.del(row)}>×</button>
+            </Tooltip>
+          )}
         </div>
-      )}
+        {row.note && <NoteBody note={row.note} />}
+      </div>
     </div>
   );
 }

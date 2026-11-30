@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Page, Card, BlockStack, InlineStack, Banner, Text, Popover, Button } from '@shopify/polaris';
 import MultiSelectDropdown from '../../../components/MultiSelectDropdown';
 import { DayList, DepositCard } from './CashDays'; // 2026-11-27 layout
@@ -29,6 +29,10 @@ import {
 //     (Σ Counted − Σ StoreCounted of the whole deposit, only when ≠ 0), Total
 //     StoreCounted and Total Counted. Opened: the deposit note and its days.
 // (Replaces the 2026-11-20 deposit table + detail list.)
+// 2026-11-30 (Hera): the two sections are tabs under the filters —
+// Discrepancy (left, default) · Deposits (right). When the chosen locations /
+// date range have no discrepancy at all (not reviewed), the page opens on
+// Deposits instead; a tab clicked by hand stays until the filters change.
 
 const PAGE_SIZE = 10; // days per page in Discrepancy (2026-11-27, Hera: was 50)
 
@@ -73,6 +77,8 @@ export default function CashAudit({ settings, locations }) {
   const [reviewing, setReviewing] = useState(false);
   const [openDeps, setOpenDeps] = useState(() => new Set()); // opened deposit cards
   const [depRows, setDepRows] = useState({});                // deposit id → its days (loaded when opened)
+  const [section, setSection] = useState(() => (memo && memo.section) || 'discrepancy'); // 'discrepancy' | 'deposits'
+  const autoPick = useRef(!memo); // pick the tab from the next load (no discrepancy → Deposits)
   const [calendar, setCalendar] = useState(false);
   const [page, setPage] = useState(1);
   const [data, setData] = useState(null);
@@ -80,7 +86,14 @@ export default function CashAudit({ settings, locations }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  useEffect(() => { memo = { visit: currentVisit(), selected, mode, custom, filter }; }, [selected, mode, custom, filter]);
+  useEffect(() => { memo = { visit: currentVisit(), selected, mode, custom, filter, section }; }, [selected, mode, custom, filter, section]);
+  // New locations / range → back to the default tab, chosen again from the next load.
+  const firstRange = useRef(true);
+  useEffect(() => {
+    if (firstRange.current) { firstRange.current = false; return; }
+    setSection('discrepancy');
+    autoPick.current = true;
+  }, [selected, mode, custom]);
   useEffect(() => { setPage(1); setPicked(new Set()); }, [selected, mode, custom, filter]);
 
   let range = null;
@@ -102,6 +115,10 @@ export default function CashAudit({ settings, locations }) {
       const [rows, deps] = await Promise.all([api('GET', `/rows?${q}`), api('GET', `/deposits?${dq}`)]);
       setData(rows);
       setDeposits(deps.deposits || []);
+      if (autoPick.current) {
+        autoPick.current = false;
+        setSection(rows.counts && rows.counts.dall === 0 ? 'deposits' : 'discrepancy');
+      }
       // The newest deposit opens by itself the first time.
       setOpenDeps(cur => (cur.size === 0 && deps.deposits && deps.deposits[0] ? new Set([deps.deposits[0].id]) : cur));
       setDepRows({});
@@ -203,8 +220,28 @@ export default function CashAudit({ settings, locations }) {
           </InlineStack>
         </Card>
 
-        {/* Discrepancy (2026-11-27) */}
-        <div style={{ padding: '8px 0 0' }}><Text variant="headingMd" as="h2">Discrepancy</Text></div>
+        {/* Discrepancy | Deposits tabs (2026-11-30, Hera) — same look as the Collect / Audit / Settings tabs */}
+        <div style={{ borderBottom: '1px solid #e1e3e5' }}>
+          <InlineStack gap="100">
+            {[{ id: 'discrepancy', label: 'Discrepancy', n: data && data.counts ? data.counts.dall : null },
+              { id: 'deposits', label: 'Deposits', n: deposits ? deposits.length : null }].map(t => {
+              const active = section === t.id;
+              return (
+                <button key={t.id} type="button" onClick={() => { autoPick.current = false; setSection(t.id); }}
+                  style={{
+                    border: 'none', background: active ? '#e3e3e3' : 'transparent', cursor: 'pointer',
+                    padding: '8px 14px', margin: '0 0 6px', borderRadius: 8, fontSize: 14,
+                    fontWeight: active ? 600 : 450, color: '#303030', display: 'inline-flex', gap: 6, alignItems: 'center',
+                  }}>
+                  {t.label}
+                  {t.n !== null && <span style={{ fontSize: 12, fontWeight: 650, padding: '0 7px', borderRadius: 999, background: active ? '#fff' : '#ebebeb' }}>{t.n}</span>}
+                </button>
+              );
+            })}
+          </InlineStack>
+        </div>
+
+        {section === 'discrepancy' && (<>
         <InlineStack align="space-between" blockAlign="center" gap="300" wrap>
           <FilterPills pills={AUDIT_PILLS} counts={data && data.counts} value={filter} onChange={setFilter} />
           <InlineStack gap="300" blockAlign="center">
@@ -236,9 +273,10 @@ export default function CashAudit({ settings, locations }) {
           )}
           <div style={{ height: 8 }} />
         </Card>
+        </>)}
 
-        {/* Deposits (2026-11-27) */}
-        <div style={{ padding: '8px 0 0' }}><Text variant="headingMd" as="h2">Deposits</Text></div>
+        {/* Deposits (2026-11-27; a tab since 2026-11-30) */}
+        {section === 'deposits' && (<>
         {!deposits && loading && <Text tone="subdued">Loading...</Text>}
         {deposits && deposits.length === 0 && <Card><Text tone="subdued">No deposits in this range.</Text></Card>}
         {(deposits || []).map(d => (
@@ -254,6 +292,7 @@ export default function CashAudit({ settings, locations }) {
             onSaveDepositNote={saveDepositNote}
           />
         ))}
+        </>)}
       </BlockStack>
     </Page>
   );
