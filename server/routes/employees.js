@@ -172,6 +172,13 @@ async function updateShopifyEmployeeTag(customerId, addTag) {
   } else {
     next = current.filter(t => t !== EMPLOYEE_TAG);
     if (next.length === current.length) return;
+    // Not an employee any more → also clear the storefront cap metafield
+    // (custom.employee_cap_balance, read by Hera Connect) — 2026-11-30, Hera.
+    // Only when the tag is really being removed (a sync calls this for every
+    // archived employee); Refresh cleans up anyone left over. Never stops the
+    // tag change.
+    try { await ED.clearBalanceMetafields([customerId]); }
+    catch (e) { console.warn(`clear employee_cap_balance ${customerId}:`, e.message); }
   }
 
   await shopifyFetch(`/customers/${customerId}.json`, {
@@ -643,6 +650,14 @@ router.post('/refresh', async (req, res) => {
     let warning = null;
     try { await ED.writeCapMetafields(capRows); }
     catch (e) { warning = `Spend refreshed, but it could not be sent to Shopify for the discount: ${e.message}`; }
+    // Archived employees: make sure the storefront cap metafield is empty
+    // (also cleans up anyone archived before 2026-11-30).
+    try {
+      const gone = await pool.query(
+        `SELECT shopify_customer_id FROM employees WHERE status <> 'active' AND shopify_customer_id IS NOT NULL`
+      );
+      await ED.clearBalanceMetafields(gone.rows.map(r => r.shopify_customer_id));
+    } catch (e) { console.warn('refresh: clear employee_cap_balance of archived:', e.message); }
 
     res.json({ ok: true, refreshed, scope, warning });
   } catch (e) {
@@ -831,6 +846,9 @@ router.post('/webhook/connecteam', async (req, res) => {
         if (emp.shopify_customer_id) {
           try { await updateShopifyEmployeeTag(emp.shopify_customer_id, true); }
           catch (e) { console.warn('webhook restored tag:', e.message); }
+          // Back as an employee → her season spend (and the storefront metafield) again (2026-11-30).
+          try { await recomputeEmployeeSpend(emp.shopify_customer_id); }
+          catch (e) { console.warn('webhook restored spend:', e.message); }
         }
       }
     }

@@ -8,6 +8,12 @@
 //     metafield, which the Function reads;
 //   • each employee's spend of the season → customer metafield
 //     $app.employee_cap = { season, spent } (read by the Function).
+//   • the same spend for the storefront (2026-11-30, Hera): customer metafield
+//     custom.employee_cap_balance = { season: "S4", amount: 580 } — JSON,
+//     definition made by Hera in the Shopify admin with Storefronts access.
+//     Read by Hera Connect's customer hub (a block for employees). season =
+//     S1…S4 of the current Toronto season (no year); amount = the season's
+//     counted spend (the cap's "used" amount, not the discount saved).
 // Settings in employee_settings (JSON { value }):
 //   discount_enabled (bool) · discount_rate (number, default 18) ·
 //   discount_combine (bool: combines with other discounts) ·
@@ -20,6 +26,9 @@ const TITLE = 'Employee Discount';
 const FUNCTION_HANDLE = 'employee-discount';
 const CONFIG_KEY = 'function-configuration';
 const CAP_KEY = 'employee_cap';
+// Storefront copy for Hera Connect (2026-11-30).
+const BALANCE_NS = 'custom';
+const BALANCE_KEY = 'employee_cap_balance';
 
 async function readSetting(key, fallback) {
   const r = await pool.query('SELECT value FROM employee_settings WHERE key = $1', [key]);
@@ -158,8 +167,56 @@ async function writeCapMetafields(list) {
     const err = userErrorText(d.metafieldsSet);
     if (err) throw new Error(err);
   }
+  // Storefront copy (custom.employee_cap_balance) — after the Function's own
+  // metafield, in its own calls: a problem here (e.g. the definition changed
+  // in the admin) is logged and never stops the discount's data.
+  try {
+    await writeBalanceMetafields(rows);
+  } catch (e) {
+    console.error('[employee discount] custom.employee_cap_balance write failed:', e.message);
+  }
+}
+
+// Clear custom.employee_cap_balance (2026-11-30, Hera): when someone stops
+// being an employee (tag removed), Hera Connect's block must have nothing to
+// show. Customers without the metafield are fine (Shopify skips them).
+async function clearBalanceMetafields(customerIds) {
+  const ids = (customerIds || []).filter(Boolean);
+  for (let i = 0; i < ids.length; i += 25) {
+    const metafields = ids.slice(i, i + 25).map(id => ({
+      ownerId: `gid://shopify/Customer/${id}`, namespace: BALANCE_NS, key: BALANCE_KEY,
+    }));
+    const d = await gql(`mutation($m: [MetafieldIdentifierInput!]!) {
+      metafieldsDelete(metafields: $m) { deletedMetafields { key } userErrors { field message } }
+    }`, { m: metafields });
+    const err = userErrorText(d.metafieldsDelete);
+    if (err) throw new Error(err);
+  }
+}
+
+// "2026-S4" → "S4"
+const shortSeason = (season) => {
+  const m = /S([1-4])$/.exec(String(season || ''));
+  return m ? `S${m[1]}` : String(season || '');
+};
+
+// custom.employee_cap_balance = { season: "S4", amount: 580 } (amount rounded to cents).
+async function writeBalanceMetafields(rows) {
+  for (let i = 0; i < rows.length; i += 25) {
+    const metafields = rows.slice(i, i + 25).map(x => ({
+      ownerId: `gid://shopify/Customer/${x.customerId}`,
+      namespace: BALANCE_NS, key: BALANCE_KEY, type: 'json',
+      value: JSON.stringify({ season: shortSeason(x.season), amount: Math.round(Number(x.spent || 0) * 100) / 100 }),
+    }));
+    const d = await gql(`mutation($m: [MetafieldsSetInput!]!) {
+      metafieldsSet(metafields: $m) { metafields { id } userErrors { field message } }
+    }`, { m: metafields });
+    const err = userErrorText(d.metafieldsSet);
+    if (err) throw new Error(err);
+  }
 }
 
 module.exports = {
   TITLE, getDiscountSettings, saveDiscountSettings, syncDiscount, readDiscount, writeCapMetafields,
+  clearBalanceMetafields, // 2026-11-30
 };
