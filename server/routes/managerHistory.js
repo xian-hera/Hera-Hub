@@ -56,6 +56,65 @@ async function upsertManagerHistory({ kind, location, ref_no, label, summary, de
   if (extra.length) await pool.query('DELETE FROM manager_history WHERE id = ANY($1)', [extra]);
 }
 
+// PO notes in Store › PO Receiving › History (2026-11-30, Hera): the
+// history snapshot keeps the PO's notes — Purchasing's (buyer_note), the
+// store's (manager_note) and each line item's (items[].line_note) — so the
+// store still sees them after the PO itself is gone. Copies the invoice's
+// CURRENT notes into every history row of that invoice; called after each
+// note change (poInvoices.js) and for rows written before this change
+// (detail.notes_synced missing). A deleted invoice leaves the snapshot as it
+// is. Never throws (history is secondary bookkeeping).
+const PO_NOTE_FIELDS = ['manager_note', 'manager_note_at', 'buyer_note', 'buyer_note_at'];
+async function syncPoHistoryNotes(invoiceId) {
+  try {
+    const h = await pool.query(
+      `SELECT id, detail FROM manager_history WHERE kind = 'po_invoice' AND (detail->>'invoice_id') = $1::text`,
+      [String(invoiceId)]
+    );
+    if (h.rows.length === 0) return;
+    const inv = await pool.query(
+      `SELECT ${PO_NOTE_FIELDS.join(', ')} FROM po_invoices WHERE id = $1`,
+      [invoiceId]
+    );
+    if (inv.rows.length === 0) return;
+    const it = await pool.query(
+      'SELECT id, line_note, line_note_at FROM po_invoice_items WHERE invoice_id = $1',
+      [invoiceId]
+    );
+    const byId = new Map(it.rows.map(r => [String(r.id), r]));
+    for (const row of h.rows) {
+      const d = row.detail || {};
+      const items = (Array.isArray(d.items) ? d.items : []).map(x => {
+        const r = byId.get(String(x.id));
+        return r ? { ...x, line_note: r.line_note, line_note_at: r.line_note_at } : x;
+      });
+      const next = { ...d, ...inv.rows[0], items, notes_synced: true };
+      await pool.query('UPDATE manager_history SET detail = $2 WHERE id = $1', [row.id, JSON.stringify(next)]);
+    }
+  } catch (e) {
+    console.error(`Failed to sync PO notes into manager history for invoice ${invoiceId}:`, e.message);
+  }
+}
+
+// Rows written before 2026-11-30 have no PO notes yet — fill them in once
+// (only invoices that still exist; see syncPoHistoryNotes).
+async function backfillPoHistoryNotes(location) {
+  try {
+    const r = await pool.query(
+      `SELECT DISTINCT detail->>'invoice_id' AS invoice_id FROM manager_history
+        WHERE kind = 'po_invoice' AND location = $1
+          AND NOT (detail ? 'notes_synced') AND (detail->>'invoice_id') IS NOT NULL`,
+      [location]
+    );
+    for (const { invoice_id } of r.rows) {
+      const id = parseInt(invoice_id, 10);
+      if (Number.isFinite(id)) await syncPoHistoryNotes(id);
+    }
+  } catch (e) {
+    console.error('Failed to backfill PO notes into manager history:', e.message);
+  }
+}
+
 // Lazy cleanup (no cron job) — run on every list read, same pattern box_pos'
 // 90-day retention (boxPo.js) and po_invoices' 200-row retention use.
 async function pruneExpired() {
@@ -79,6 +138,7 @@ router.get('/', async (req, res) => {
     const { kind, location } = req.query;
     if (!kind || !location) return res.status(400).json({ error: 'kind and location are required' });
     await pruneExpired();
+    if (kind === 'po_invoice') await backfillPoHistoryNotes(location); // PO notes (2026-11-30)
     // Transfer rows (2026-10-22, Hera): also the transfer's Shopify number,
     // tags and CURRENT status (Store › Transfers › History shows them; the
     // Hub-internal transfer_no in ref_no is never shown). Matched by
@@ -130,7 +190,13 @@ router.get('/:id', async (req, res) => {
       [req.params.id]
     );
     if (result.rows.length === 0) return res.status(404).json({ error: 'History entry not found' });
-    const row = result.rows[0];
+    let row = result.rows[0];
+    // PO notes (2026-11-30): a row written before then gets its notes now.
+    if (row.kind === 'po_invoice' && row.detail && !row.detail.notes_synced && row.detail.invoice_id) {
+      await syncPoHistoryNotes(row.detail.invoice_id);
+      const again = await pool.query('SELECT detail FROM manager_history WHERE id = $1', [row.id]);
+      if (again.rows[0]) row = { ...row, detail: again.rows[0].detail };
+    }
     res.json(row.label === 'Waiting for buyer review' ? { ...row, label: 'Submitted' } : row); // see GET / above
   } catch (e) {
     console.error('GET /api/manager-history/:id error:', e);
@@ -138,4 +204,4 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-module.exports = { router, insertManagerHistory, upsertManagerHistory };
+module.exports = { router, insertManagerHistory, upsertManagerHistory, syncPoHistoryNotes };

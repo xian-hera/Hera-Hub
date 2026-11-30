@@ -3,6 +3,7 @@ import {
   Page, Layout, Card, BlockStack, InlineStack, Text, Banner, Spinner,
 } from '@shopify/polaris';
 import { useNavigate, useParams } from 'react-router-dom';
+import { LineNoteIcon } from '../shared/lineNote';
 
 // Read-only "History in past 15 days" detail page for a PO Receiving invoice
 // the manager already submitted (see ManagerPOReceiving.js's History section,
@@ -11,7 +12,10 @@ import { useNavigate, useParams } from 'react-router-dom';
 // ManagerPOReceivingDetail.js — this page reads manager_history.detail (a
 // frozen snapshot, including wig_number values captured at submit time), not
 // the live po_invoice_items table. No Note button, no Submit button (there's
-// nothing left to submit or reply to on a frozen record) — Export PDF stays,
+// nothing left to submit or reply to on a frozen record) — the PO's notes are
+// shown read-only (2026-11-30, Hera: Purchasing's note, the store's note and
+// every line note, kept in the snapshot — see syncPoHistoryNotes in
+// server/routes/managerHistory.js) — Export PDF stays,
 // per Hera (2026-09-10 correction): it calls the same live
 // GET /:id/export-pdf route the live page uses (via the invoice_id captured
 // in the frozen snapshot), so it always reflects the invoice's current
@@ -23,6 +27,9 @@ function formatDate(dateStr) {
   const months = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
   return `${d.getFullYear()}.${months[d.getMonth()]}.${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
 }
+
+// Note text keeps the writer's line breaks (2026-11-30).
+const NOTE_TEXT = { whiteSpace: 'pre-wrap', wordBreak: 'break-word' };
 
 function ManagerPOReceivingHistoryDetail() {
   const navigate = useNavigate();
@@ -152,6 +159,32 @@ function ManagerPOReceivingHistoryDetail() {
                 </InlineStack>
               </InlineStack>
 
+              {/* PO notes, read-only (2026-11-30, Hera). */}
+              {(detail.buyer_note || detail.manager_note) && (
+                <Card>
+                  <BlockStack gap="300">
+                    {detail.buyer_note && (
+                      <BlockStack gap="050">
+                        <InlineStack gap="200" blockAlign="center">
+                          <Text variant="bodySm" tone="subdued">Purchasing note</Text>
+                          {detail.buyer_note_at && <Text variant="bodySm" tone="subdued">{formatDate(detail.buyer_note_at)}</Text>}
+                        </InlineStack>
+                        <div style={NOTE_TEXT}>{detail.buyer_note}</div>
+                      </BlockStack>
+                    )}
+                    {detail.manager_note && (
+                      <BlockStack gap="050">
+                        <InlineStack gap="200" blockAlign="center">
+                          <Text variant="bodySm" tone="subdued">Store note</Text>
+                          {detail.manager_note_at && <Text variant="bodySm" tone="subdued">{formatDate(detail.manager_note_at)}</Text>}
+                        </InlineStack>
+                        <div style={NOTE_TEXT}>{detail.manager_note}</div>
+                      </BlockStack>
+                    )}
+                  </BlockStack>
+                </Card>
+              )}
+
               <InlineStack gap="200" wrap>
                 {ITEM_FILTERS.map(f => {
                   const active = itemFilter === f.key;
@@ -196,6 +229,10 @@ function ManagerPOReceivingHistoryDetail() {
                             <td style={{ padding: '10px' }}>
                               <div style={{ fontWeight: 500 }}>{item.name || '-'}</div>
                               <div style={{ fontSize: '12px', color: '#6d7175' }}>{item.sku || '-'}</div>
+                              {/* Line note, read-only (2026-11-30, Hera) — shown as text: no hover on a phone. */}
+                              {item.line_note && (
+                                <div style={{ ...NOTE_TEXT, marginTop: 4, fontSize: '12px', color: '#005bd3' }}>{item.line_note}</div>
+                              )}
                             </td>
                             <td style={{ padding: '10px', color: '#6d7175' }}>{item.wig_number || ''}</td>
                             <td style={{ padding: '10px' }}>{item.quantity}</td>
@@ -207,6 +244,7 @@ function ManagerPOReceivingHistoryDetail() {
                               ) : (
                                 <span style={{ color: '#d72c0d', fontWeight: 700 }}>{item.store_count}</span>
                               )}
+                              <LineNoteIcon note={item.line_note} />
                             </td>
                           </tr>
                         );

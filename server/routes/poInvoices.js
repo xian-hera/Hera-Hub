@@ -716,7 +716,15 @@ router.get('/pending', async (req, res) => {
              COALESCE(SUM(CASE WHEN it.committed THEN 1 ELSE 0 END), 0) AS committed_count,
              -- line items whose store count differs from the invoice qty —
              -- drives the red "!" pill next to "Store counted" (2026-10-22, Hera)
-             COALESCE(SUM(CASE WHEN it.store_count IS NOT NULL AND it.store_count <> it.quantity THEN 1 ELSE 0 END), 0) AS count_mismatch_count
+             COALESCE(SUM(CASE WHEN it.store_count IS NOT NULL AND it.store_count <> it.quantity THEN 1 ELSE 0 END), 0) AS count_mismatch_count,
+             -- Archived list pills (2026-11-30, Hera): "Store Note" when the store
+             -- left a PO note or any line note; "Discrepancy" uses count_mismatch_count
+             (NULLIF(BTRIM(i.manager_note), '') IS NOT NULL) AS has_manager_note,
+             COUNT(it.id) FILTER (WHERE NULLIF(BTRIM(it.line_note), '') IS NOT NULL) AS line_note_count,
+             -- "Not Listed" pill: lines the store added (not on the invoice); the
+             -- "Discrepancy" pill counts only the invoice's own lines (2026-11-30, Hera)
+             COUNT(it.id) FILTER (WHERE it.added_by_store) AS not_listed_count,
+             COUNT(it.id) FILTER (WHERE NOT COALESCE(it.added_by_store, FALSE) AND it.store_count IS NOT NULL AND it.store_count <> it.quantity) AS listed_mismatch_count
       FROM po_invoices i
       JOIN po_suppliers s ON s.id = i.supplier_id
       LEFT JOIN po_invoice_items it ON it.invoice_id = i.id
@@ -739,7 +747,7 @@ router.get('/pending', async (req, res) => {
           AND (s2.name ILIKE $${params.length} OR i2.location ILIKE $${params.length} OR i2.invoice_number ILIKE $${params.length} OR i2.po_number ILIKE $${params.length} OR it2.sku ILIKE $${params.length} OR it2.code ILIKE $${params.length})
       )`;
     }
-    query += ` GROUP BY i.id, i.invoice_number, i.po_number, i.location, i.status, i.committing, i.commit_error, i.created_at, s.name, s.currency ORDER BY i.created_at DESC`;
+    query += ` GROUP BY i.id, i.invoice_number, i.po_number, i.location, i.status, i.committing, i.commit_error, i.created_at, i.manager_note, s.name, s.currency ORDER BY i.created_at DESC`;
     const result = await pool.query(query, params);
     res.json(result.rows);
   } catch (e) {
@@ -1210,6 +1218,7 @@ router.post('/pending/:id/notes/buyer', async (req, res) => {
       `UPDATE po_invoices SET buyer_note = $1, buyer_note_at = NOW(), updated_at = NOW() WHERE id = $2 RETURNING *`,
       [text.trim(), id]
     );
+    await syncHistoryNotes(id);
     res.json(result.rows[0]);
   } catch (e) {
     console.error('POST /api/po-invoices/pending/:id/notes/buyer error:', e);
@@ -1225,6 +1234,7 @@ router.delete('/pending/:id/notes/buyer', async (req, res) => {
       [id]
     );
     if (result.rows.length === 0) return res.status(404).json({ error: 'Invoice not found' });
+    await syncHistoryNotes(id);
     res.json(result.rows[0]);
   } catch (e) {
     console.error('DELETE /api/po-invoices/pending/:id/notes/buyer error:', e);
@@ -1244,6 +1254,7 @@ router.post('/pending/:id/notes/manager', async (req, res) => {
       `UPDATE po_invoices SET manager_note = $1, manager_note_at = NOW(), updated_at = NOW() WHERE id = $2 RETURNING *`,
       [text.trim(), id]
     );
+    await syncHistoryNotes(id);
     res.json(result.rows[0]);
   } catch (e) {
     console.error('POST /api/po-invoices/pending/:id/notes/manager error:', e);
@@ -1259,6 +1270,7 @@ router.delete('/pending/:id/notes/manager', async (req, res) => {
       [id]
     );
     if (result.rows.length === 0) return res.status(404).json({ error: 'Invoice not found' });
+    await syncHistoryNotes(id);
     res.json(result.rows[0]);
   } catch (e) {
     console.error('DELETE /api/po-invoices/pending/:id/notes/manager error:', e);
@@ -1603,6 +1615,7 @@ router.put('/manager/receiving/:id/items/:itemId/note', async (req, res) => {
       [text, req.params.itemId, req.params.id]
     );
     if (r.rows.length === 0) return res.status(404).json({ error: 'Item not found' });
+    await syncHistoryNotes(req.params.id);
     res.json(r.rows[0]);
   } catch (e) {
     console.error('PUT /api/po-invoices/manager/receiving/:id/items/:itemId/note error:', e);
@@ -1616,12 +1629,19 @@ router.delete('/manager/receiving/:id/items/:itemId/note', async (req, res) => {
       [req.params.itemId, req.params.id]
     );
     if (r.rows.length === 0) return res.status(404).json({ error: 'Item not found' });
+    await syncHistoryNotes(req.params.id);
     res.json({ id: r.rows[0].id, line_note: null, line_note_at: null });
   } catch (e) {
     console.error('DELETE /api/po-invoices/manager/receiving/:id/items/:itemId/note error:', e);
     res.status(500).json({ error: e.message });
   }
 });
+
+// PO notes → the store's History snapshot (2026-11-30, Hera). Never throws.
+async function syncHistoryNotes(invoiceId) {
+  const { syncPoHistoryNotes } = require('./managerHistory');
+  await syncPoHistoryNotes(invoiceId);
+}
 
 // Store › PO Receiving › History label (2026-10-22, Hera): 'Committed' once
 // Purchasing committed the PO, back to 'Submitted' on Undo commit. Never
@@ -2045,6 +2065,13 @@ router.post('/manager/receiving/:id/submit', async (req, res) => {
           invoice_number: invoice.invoice_number,
           supplier_name: supplier.name || '',
           location: invoice.location,
+          // PO notes kept for the store's History (2026-11-30, Hera); later
+          // changes are copied in by syncPoHistoryNotes (managerHistory.js).
+          manager_note: invoice.manager_note || null,
+          manager_note_at: invoice.manager_note_at || null,
+          buyer_note: invoice.buyer_note || null,
+          buyer_note_at: invoice.buyer_note_at || null,
+          notes_synced: true,
           items,
         },
       });

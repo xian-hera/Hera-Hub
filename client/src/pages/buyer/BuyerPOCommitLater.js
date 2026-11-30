@@ -58,6 +58,47 @@ const LIST_COLUMNS = ['PO Number', 'Supplier', 'Location', 'Schedule', 'Quantity
 const HIDDEN_COLUMNS = ['Quantity', 'Subtotal'];
 const HIDDEN_COLUMNS_PHONE = [...HIDDEN_COLUMNS, 'Schedule'];
 
+// Archived PO hint pills (2026-11-30, Hera), in the free space of the
+// Schedule column (Quantity / Subtotal are hidden), right of the DD / PB pills:
+// "Store Note" (orange) — the store left a PO note or any line note;
+// "Discrepancy" (red) — at least one invoice line's store count differs from
+// the invoice qty; "Not Listed" (light blue, 2026-11-30) — the store added
+// item(s) that are not on the invoice (those no longer count as a
+// Discrepancy). Only on archived (committed) POs. On a phone the Schedule
+// column is hidden, so they go under the location.
+const HINT_PILL = {
+  display: 'inline-block', padding: '1px 12px', borderRadius: 999, color: '#000',
+  fontSize: 13, lineHeight: '20px', whiteSpace: 'nowrap', verticalAlign: 'middle',
+};
+function ArchivedHintPills({ inv }) {
+  if (inv.status !== 'committed' && inv.status !== 'archived') return null;
+  const lineNotes = Number(inv.line_note_count || 0);
+  const mismatches = Number(inv.listed_mismatch_count || 0);
+  const notListed = Number(inv.not_listed_count || 0);
+  const storeNote = !!inv.has_manager_note || lineNotes > 0;
+  if (!storeNote && mismatches === 0 && notListed === 0) return null;
+  const noteTitle = [inv.has_manager_note ? 'PO note from the store' : null,
+    lineNotes > 0 ? `${lineNotes} line note(s)` : null].filter(Boolean).join(' + ');
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 16 }}>
+      {storeNote && <span title={noteTitle} style={{ ...HINT_PILL, background: '#ffd6a4' }}>Store Note</span>}
+      {mismatches > 0 && (
+        <span title={`${mismatches} line item(s) counted differently from the invoice`} style={{ ...HINT_PILL, background: '#fed3d1' }}>
+          Discrepancy
+        </span>
+      )}
+      {notListed > 0 && (
+        <span title={`${notListed} item(s) added by the store, not on the invoice`} style={{ ...HINT_PILL, background: '#d5ebff' }}>
+          Not Listed
+        </span>
+      )}
+    </div>
+  );
+}
+const hasArchivedHint = (inv) => (inv.status === 'committed' || inv.status === 'archived')
+  && (!!inv.has_manager_note || Number(inv.line_note_count || 0) > 0
+    || Number(inv.listed_mismatch_count || 0) > 0 || Number(inv.not_listed_count || 0) > 0);
+
 function BuyerPOCommitLater() {
   const navigate = useNavigate();
 
@@ -298,16 +339,21 @@ function BuyerPOCommitLater() {
     // the Schedule column on 2026-10-22 (Hera) — on its first line when the
     // PO has no DD pill.
     inv.supplier_name,
-    isPhone && (poEntries(dd, inv.id).length > 0 || poPb(dd, inv.id)) ? (
+    isPhone && (poEntries(dd, inv.id).length > 0 || poPb(dd, inv.id) || hasArchivedHint(inv)) ? (
       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
         <span>{inv.location}</span>
         <DDList entries={poEntries(dd, inv.id)} />
         <PBGreyPill pb={poPb(dd, inv.id)} />
+        <ArchivedHintPills inv={inv} />
       </div>
     ) : inv.location,
-    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
-      <DDList entries={poEntries(dd, inv.id)} />
-      <PBGreyPill pb={poPb(dd, inv.id)} />
+    // Schedule: DD / PB pills, then the archived hint pills to their right (2026-11-30).
+    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 36 }}>
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
+        <DDList entries={poEntries(dd, inv.id)} />
+        <PBGreyPill pb={poPb(dd, inv.id)} />
+      </div>
+      <ArchivedHintPills inv={inv} />
     </div>,
     inv.quantity,
     (
