@@ -153,33 +153,76 @@ async function saveDiscountSettings({ enabled, rate, combine }) {
 
 // Customer metafields: [{ customerId, season, spent }] → $app.employee_cap.
 // metafieldsSet takes at most 25 at a time.
+// 2026-11-30: metafieldsSet is all-or-nothing per call, so one bad customer
+// (deleted in Shopify, wrong id…) used to fail its whole batch of 25 and stop
+// everything after it — including custom.employee_cap_balance. Now a failed
+// batch is retried one customer at a time, the bad ones are skipped and
+// listed, and the storefront copy is always written.
+// Returns { capWritten, capFailed, balanceWritten, balanceFailed, balanceError }
+// (capFailed / balanceFailed = [{ customerId, message }]).
 async function writeCapMetafields(list) {
   const rows = list.filter(x => x.customerId);
-  for (let i = 0; i < rows.length; i += 25) {
-    const metafields = rows.slice(i, i + 25).map(x => ({
-      ownerId: `gid://shopify/Customer/${x.customerId}`,
-      namespace: '$app', key: CAP_KEY, type: 'json',
-      value: JSON.stringify({ season: x.season, spent: Math.round(Number(x.spent || 0) * 100) / 100 }),
-    }));
-    const d = await gql(`mutation($m: [MetafieldsSetInput!]!) {
-      metafieldsSet(metafields: $m) { metafields { id } userErrors { field message } }
-    }`, { m: metafields });
-    const err = userErrorText(d.metafieldsSet);
-    if (err) throw new Error(err);
-  }
-  // Storefront copy (custom.employee_cap_balance) — after the Function's own
-  // metafield, in its own calls: a problem here (e.g. the definition changed
-  // in the admin) is logged and never stops the discount's data.
-  // Returns { balanceError } so Refresh can show it (2026-11-30).
+  const cap = await setMetafieldsResilient(rows, x => ({
+    ownerId: `gid://shopify/Customer/${x.customerId}`,
+    namespace: '$app', key: CAP_KEY, type: 'json',
+    value: JSON.stringify({ season: x.season, spent: Math.round(Number(x.spent || 0) * 100) / 100 }),
+  }), '$app.employee_cap');
+  // Storefront copy (custom.employee_cap_balance) — in its own calls, always
+  // run, even when some $app writes failed.
+  let bal = { written: 0, failed: [] };
   let balanceError = null;
   try {
-    const n = await writeBalanceMetafields(rows);
-    console.log(`[employee discount] custom.employee_cap_balance written for ${n} customer(s)`);
+    bal = await writeBalanceMetafields(rows);
+    console.log(`[employee discount] custom.employee_cap_balance written for ${bal.written} customer(s)`
+      + (bal.failed.length ? `, failed for ${bal.failed.length}` : ''));
   } catch (e) {
     balanceError = e.message;
     console.error('[employee discount] custom.employee_cap_balance write failed:', e.message);
   }
-  return { balanceError };
+  if (!balanceError && bal.failed.length) balanceError = describeFailed(bal.failed);
+  return {
+    capWritten: cap.written, capFailed: cap.failed,
+    balanceWritten: bal.written, balanceFailed: bal.failed, balanceError,
+  };
+}
+
+// "N customer(s) failed: 123 (msg); 456 (msg)…" — first 5 only.
+function describeFailed(failed) {
+  const shown = failed.slice(0, 5).map(f => `${f.customerId} (${f.message})`).join('; ');
+  return `${failed.length} customer(s) failed: ${shown}${failed.length > 5 ? '; …' : ''}`;
+}
+
+// metafieldsSet in batches of 25; a failed batch (userErrors or a thrown
+// GraphQL error) is retried one row at a time so only the bad rows are lost.
+// Every failure is logged. Returns { written, failed: [{ customerId, message }] }.
+async function setMetafieldsResilient(rows, toInput, label) {
+  const MUT = `mutation($m: [MetafieldsSetInput!]!) {
+    metafieldsSet(metafields: $m) { metafields { id } userErrors { field message } }
+  }`;
+  const send = async (batch) => {
+    const d = await gql(MUT, { m: batch.map(toInput) });
+    const err = userErrorText(d.metafieldsSet);
+    if (err) throw new Error(err);
+    return ((d.metafieldsSet && d.metafieldsSet.metafields) || []).length;
+  };
+  let written = 0;
+  const failed = [];
+  for (let i = 0; i < rows.length; i += 25) {
+    const batch = rows.slice(i, i + 25);
+    try {
+      written += await send(batch);
+    } catch (e) {
+      console.warn(`[employee discount] ${label}: batch ${i / 25 + 1} failed (${e.message}) — retrying one by one`);
+      for (const row of batch) {
+        try { written += await send([row]); }
+        catch (e1) {
+          failed.push({ customerId: row.customerId, message: e1.message });
+          console.error(`[employee discount] ${label}: customer ${row.customerId} failed:`, e1.message);
+        }
+      }
+    }
+  }
+  return { written, failed };
 }
 
 // Clear custom.employee_cap_balance (2026-11-30, Hera): when someone stops
@@ -207,21 +250,11 @@ const shortSeason = (season) => {
 
 // custom.employee_cap_balance = { season: "S4", amount: 580 } (amount rounded to cents).
 async function writeBalanceMetafields(rows) {
-  let written = 0;
-  for (let i = 0; i < rows.length; i += 25) {
-    const metafields = rows.slice(i, i + 25).map(x => ({
-      ownerId: `gid://shopify/Customer/${x.customerId}`,
-      namespace: BALANCE_NS, key: BALANCE_KEY, type: 'json',
-      value: JSON.stringify({ season: shortSeason(x.season), amount: Math.round(Number(x.spent || 0) * 100) / 100 }),
-    }));
-    const d = await gql(`mutation($m: [MetafieldsSetInput!]!) {
-      metafieldsSet(metafields: $m) { metafields { id } userErrors { field message } }
-    }`, { m: metafields });
-    const err = userErrorText(d.metafieldsSet);
-    if (err) throw new Error(err);
-    written += ((d.metafieldsSet && d.metafieldsSet.metafields) || []).length;
-  }
-  return written;
+  return setMetafieldsResilient(rows, x => ({
+    ownerId: `gid://shopify/Customer/${x.customerId}`,
+    namespace: BALANCE_NS, key: BALANCE_KEY, type: 'json',
+    value: JSON.stringify({ season: shortSeason(x.season), amount: Math.round(Number(x.spent || 0) * 100) / 100 }),
+  }), BALANCE_NS + '.' + BALANCE_KEY);
 }
 
 module.exports = {

@@ -648,16 +648,28 @@ router.post('/refresh', async (req, res) => {
     // Employee Discount: the discount Function reads each employee's spend
     // from her customer metafield (2026-11-12).
     let warning = null;
+    const warnings = [];
     try {
       const r = await ED.writeCapMetafields(capRows);
+      // 2026-11-30: bad customers are skipped (not the whole batch) and listed here
+      if (r.capFailed.length) {
+        const ids = r.capFailed.slice(0, 5).map(f => `${f.customerId} (${f.message})`).join('; ');
+        warnings.push(`${r.capFailed.length} employee(s) could not be sent to Shopify for the discount: ${ids}${r.capFailed.length > 5 ? '; …' : ''}`);
+      }
       // storefront copy (custom.employee_cap_balance) failed → show it too (2026-11-30)
-      if (r && r.balanceError) warning = `Spend refreshed, but custom.employee_cap_balance could not be written: ${r.balanceError}`;
+      if (r.balanceError) warnings.push(`custom.employee_cap_balance: ${r.balanceError}`);
+      console.log(`[employees] refresh: ${employees.length} active employee(s), ${capRows.length} counted; `
+        + `$app.employee_cap written ${r.capWritten}, custom.employee_cap_balance written ${r.balanceWritten}`);
     }
-    catch (e) { warning = `Spend refreshed, but it could not be sent to Shopify for the discount: ${e.message}`; }
-    console.log(`[employees] refresh: ${employees.length} active employee(s), ${capRows.length} sent to Shopify`);
+    catch (e) {
+      warnings.push(`Spend could not be sent to Shopify: ${e.message}`);
+      console.error('[employees] refresh: write to Shopify failed:', e);
+    }
+    if (warnings.length) warning = `Spend refreshed, but: ${warnings.join(' | ')}`;
     if (employees.length && capRows.length < employees.length && !warning) {
       warning = `Spend could not be counted for ${employees.length - capRows.length} of ${employees.length} employees (see the server log); their Shopify metafields were not updated.`;
     }
+    if (warning) console.warn('[employees] refresh warning:', warning); // 2026-11-30: also in the Render log
     // Archived employees: make sure the storefront cap metafield is empty
     // (also cleans up anyone archived before 2026-11-30).
     try {
@@ -784,7 +796,11 @@ async function recomputeEmployeeSpend(shopifyCustomerId) {
       total_amount      = EXCLUDED.total_amount,
       last_refreshed_at = NOW()
   `, [emp.id, season, total]);
-  await ED.writeCapMetafields([{ customerId: emp.shopify_customer_id, season, spent: total }]);
+  const w = await ED.writeCapMetafields([{ customerId: emp.shopify_customer_id, season, spent: total }]);
+  // 2026-11-30: writeCapMetafields no longer throws for a bad customer — keep
+  // the webhook's old behaviour (an error in its log) when the discount's own
+  // metafield was not written.
+  if (w.capFailed.length) throw new Error(`$app.employee_cap not written: ${w.capFailed[0].message}`);
   return total;
 }
 

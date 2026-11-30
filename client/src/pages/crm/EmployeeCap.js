@@ -222,10 +222,11 @@ function EmployeeCap() {
         body:    JSON.stringify({ cap_amount: val }),
       });
       const data = await res.json().catch(() => ({}));
-      if (data.warning) setError(data.warning); // cap not sent to the Shopify discount (2026-11-12)
       setCapAmount(val);
       setEditingCap(false);
       await loadEmployees(1);
+      // after the reload: loadEmployees() clears the banner (2026-11-30)
+      if (data.warning) setError(data.warning); // cap not sent to the Shopify discount (2026-11-12)
     } catch (e) {
       setError(e.message);
     } finally {
@@ -280,8 +281,9 @@ function EmployeeCap() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Refresh failed');
-      if (data.warning) setError(data.warning); // spend not sent to Shopify for the discount (2026-11-12)
       await Promise.all([loadSettings(), loadEmployees(page)]);
+      // after the reload: loadEmployees() clears the banner (2026-11-30)
+      if (data.warning) setError(data.warning); // spend not sent to Shopify for the discount (2026-11-12)
     } catch (e) {
       setError(e.message);
     } finally {
