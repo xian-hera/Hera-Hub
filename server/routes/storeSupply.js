@@ -15,8 +15,9 @@
 //   DELETE /items/:id · POST /items/:id/move { dir }
 // Store:
 //   GET    /store?location=MTL01             → deadline, last submission, items, this cycle's request
-//   PUT    /store/draft  { location, lines: [{ itemId, qty }] }
-//   POST   /store/submit { location, lines: [{ itemId, qty }] }
+//   PUT    /store/draft  { location, lines: [{ itemId, qty }] }   the Request area (not submitted)
+//   POST   /store/submit { location, lines: [{ itemId, qty }] }   adds them to this cycle's request
+//          (2026-12-03: the store submits by hand, any number of times per cycle)
 // WH, step 2:
 //   GET    /requests?batch=current|next      → { from, to, finished, open, requests: [{ id, location, status, lines }] }
 //   PATCH  /requests/:id/lines/:lineId { qty } · POST /requests/:id/approve · POST /requests/:id/unapprove
@@ -247,13 +248,16 @@ router.patch('/items/:id', async (req, res) => {
           WHERE l.request_id = r.id AND r.status = 'draft' AND l.item_id = $1`,
         [req.params.id]
       );
+      // the store's Request area (2026-12-03)
+      await pool.query('DELETE FROM supply_store_drafts WHERE item_id = $1', [req.params.id]);
     }
     res.json({ groups: await loadGroups(), notice });
   } catch (e) { fail(res, e, 'PATCH /api/store-supply/items/:id'); }
 });
 
-// Deleting an item takes it out of every Store draft; submitted requests
-// keep their copy of its name / pack size.
+// Deleting an item takes it out of every Store draft (supply_store_drafts
+// rows go with it: ON DELETE CASCADE); submitted requests keep their copy of
+// its name / pack size.
 router.delete('/items/:id', async (req, res) => {
   const client = await pool.connect();
   try {
@@ -733,9 +737,15 @@ function storeLocation(req) {
   return loc && loc !== HQ ? loc : null;
 }
 
-// The store's request for the current deadline (+ its lines). A draft is
-// shown with the items' live name / pack size / max; quantities above a
-// (lowered) Max are cut back and flagged `capped`.
+// The store's page (2026-12-03, Hera — the store submits by hand):
+//   request   = its Request area (supply_store_drafts, not submitted yet;
+//               kept across deadlines), with the items' live name / pack size;
+//   submitted = what it submitted for the current deadline (the
+//               supply_requests row; read-only).
+// Max applies per cycle: an item's `max` (left list and Request area) is
+// what is still allowed = Max − already submitted this cycle; quantities
+// above it (a lowered Max, or a new submit) are cut back and flagged
+// `capped`. Items that stopped being Available leave the Request area.
 async function storeView(location) {
   const s = await SS.getSettings();
   // Stores don't see Archived items; Out of Stock ones go to the bottom of
@@ -751,38 +761,46 @@ async function storeView(location) {
   );
   const last = lastRes.rows[0] ? { at: lastRes.rows[0].submitted_at, auto: lastRes.rows[0].auto_submitted } : null;
   if (!s.current) return { setUp: false, groups, lastSubmission: last };
-  const reqRes = await pool.query('SELECT * FROM supply_requests WHERE location = $1 AND deadline = $2::date', [location, s.current]);
+  // Submitted this cycle
+  const reqRes = await pool.query(
+    `SELECT * FROM supply_requests WHERE location = $1 AND deadline = $2::date AND status IN ('submitted', 'approved')`,
+    [location, s.current]
+  );
   const r = reqRes.rows[0] || null;
-  let lines = [];
-  if (r) {
-    const l = await pool.query(
-      `SELECT l.id, l.item_id, l.item_name, l.pack_size, l.qty, i.name AS live_name, i.pack_size AS live_pack, i.max_qty, i.status AS live_status
-         FROM supply_request_lines l LEFT JOIN supply_items i ON i.id = l.item_id
-        WHERE l.request_id = $1 ORDER BY l.sort_order, l.id`,
-      [r.id]
-    );
-    if (r.status === 'draft') {
-      for (const x of l.rows) {
-        if (x.item_id == null) continue;
-        if (x.live_status && x.live_status !== 'available') {
-          await pool.query('DELETE FROM supply_request_lines WHERE id = $1', [x.id]);
-          continue;
-        }
-        let qty = x.qty;
-        let capped = false;
-        if (x.max_qty && qty > x.max_qty) {
-          qty = x.max_qty; capped = true;
-          await pool.query('UPDATE supply_request_lines SET qty = $2 WHERE id = $1', [x.id, qty]);
-        }
-        lines.push({ itemId: x.item_id, name: x.live_name, packSize: x.live_pack || '', max: x.max_qty, qty, capped });
-      }
-    } else {
-      lines = l.rows.map(x => ({ itemId: x.item_id, name: x.item_name, packSize: x.pack_size || '', qty: x.qty }));
+  const submittedLines = r ? (await pool.query(
+    `SELECT l.item_id, l.item_name, l.pack_size, l.qty FROM supply_request_lines l
+      WHERE l.request_id = $1 ORDER BY l.sort_order, l.id`, [r.id]
+  )).rows.map(x => ({ itemId: x.item_id, name: x.item_name, packSize: x.pack_size || '', qty: x.qty })) : [];
+  const usedBy = new Map();
+  submittedLines.forEach(l => { if (l.itemId != null) usedBy.set(l.itemId, (usedBy.get(l.itemId) || 0) + l.qty); });
+  const left = (item) => (item.max ? Math.max(0, item.max - (usedBy.get(item.id) || 0)) : null);
+  groups.forEach(g => g.items.forEach(i => { i.maxTotal = i.max; i.max = left(i); i.submitted = usedBy.get(i.id) || 0; }));
+  // Request area (not submitted yet)
+  const d = await pool.query(
+    `SELECT d.id, d.item_id, d.qty, i.name, i.pack_size, i.max_qty, i.status
+       FROM supply_store_drafts d JOIN supply_items i ON i.id = d.item_id
+      WHERE d.location = $1 ORDER BY d.sort_order, d.id`,
+    [location]
+  );
+  const lines = [];
+  for (const x of d.rows) {
+    const max = x.max_qty ? Math.max(0, x.max_qty - (usedBy.get(x.item_id) || 0)) : null;
+    if (x.status !== 'available' || max === 0) {
+      await pool.query('DELETE FROM supply_store_drafts WHERE id = $1', [x.id]);
+      continue;
     }
+    let qty = x.qty;
+    let capped = false;
+    if (max != null && qty > max) {
+      qty = max; capped = true;
+      await pool.query('UPDATE supply_store_drafts SET qty = $2 WHERE id = $1', [x.id, qty]);
+    }
+    lines.push({ itemId: x.item_id, name: x.name, packSize: x.pack_size || '', max, qty, capped });
   }
   return {
     setUp: true, today: SS.torontoToday(), deadline: s.current, groups, lastSubmission: last,
-    request: r ? { status: r.status, submittedAt: r.submitted_at, lines } : { status: 'none', lines: [] },
+    request: { status: 'draft', lines },
+    submitted: r ? { status: r.status, submittedAt: r.submitted_at, lines: submittedLines } : { status: 'none', lines: [] },
   };
 }
 
@@ -794,50 +812,88 @@ router.get('/store', async (req, res) => {
   } catch (e) { fail(res, e, 'GET /api/store-supply/store'); }
 });
 
-// Save the draft (whole list); submit = save + submit. Lines: known items
-// only, qty a whole number ≥ 1, cut back to the item's Max.
-async function saveDraft(client, location, linesIn, submit) {
+// Save the Request area (whole list). Lines: Available items only, qty a
+// whole number ≥ 1, cut back to what the item's Max still allows this cycle.
+async function saveDraft(client, location, linesIn) {
   const s = await SS.getSettings(client);
   if (!s.current) return { status: 400, error: 'Store Supply is not open yet.' };
-  const ex = await client.query(
-    'SELECT * FROM supply_requests WHERE location = $1 AND deadline = $2::date FOR UPDATE', [location, s.current]
-  );
-  if (ex.rows[0] && ex.rows[0].status !== 'draft') return { status: 409, error: 'You have already submitted a request for this cycle.' };
   const ids = [...new Set((Array.isArray(linesIn) ? linesIn : []).map(l => posInt(l && l.itemId)).filter(Boolean))];
   // only Available items can be requested (2026-11-10)
   const items = ids.length ? (await client.query(`SELECT id, name, pack_size, max_qty FROM supply_items WHERE id = ANY($1) AND status = 'available'`, [ids])).rows : [];
   const byId = new Map(items.map(i => [i.id, i]));
+  const used = new Map((await client.query(
+    `SELECT l.item_id, SUM(l.qty)::int AS q FROM supply_requests r JOIN supply_request_lines l ON l.request_id = r.id
+      WHERE r.location = $1 AND r.deadline = $2::date AND r.status IN ('submitted', 'approved') AND l.item_id IS NOT NULL
+      GROUP BY l.item_id`, [location, s.current]
+  )).rows.map(x => [x.item_id, x.q]));
   const lines = [];
   for (const l of (Array.isArray(linesIn) ? linesIn : [])) {
     const it = byId.get(posInt(l && l.itemId));
     if (!it || lines.some(x => x.item.id === it.id)) continue;
     let qty = posInt(l.qty);
     if (!qty) continue;
-    if (it.max_qty && qty > it.max_qty) qty = it.max_qty;
+    if (it.max_qty) {
+      const allowed = Math.max(0, it.max_qty - (used.get(it.id) || 0));
+      if (allowed === 0) continue;
+      if (qty > allowed) qty = allowed;
+    }
     lines.push({ item: it, qty });
   }
-  if (submit && lines.length === 0) return { status: 400, error: 'Add at least one item first.' };
+  await client.query('DELETE FROM supply_store_drafts WHERE location = $1', [location]);
+  for (let k = 0; k < lines.length; k += 1) {
+    await client.query(
+      'INSERT INTO supply_store_drafts (location, item_id, qty, sort_order) VALUES ($1, $2, $3, $4)',
+      [location, lines[k].item.id, lines[k].qty, k]
+    );
+  }
+  return { lines, current: s.current };
+}
+
+// Submit (2026-12-03, Hera): the Request area's items are added to the
+// store's request for the current deadline (created on the first Submit) and
+// the Request area is emptied. An item already submitted this cycle gets its
+// qty added to that line (and to WH's changed qty, if any). A request WH
+// had already approved goes back to not approved, so WH reviews the new
+// items. Submitted items can't be changed by the store.
+async function submitDraft(client, location, linesIn) {
+  const saved = await saveDraft(client, location, linesIn);
+  if (saved.error) return saved;
+  if (!saved.lines.length) return { status: 400, error: 'Add at least one item first.' };
+  const ex = await client.query(
+    'SELECT * FROM supply_requests WHERE location = $1 AND deadline = $2::date FOR UPDATE', [location, saved.current]
+  );
   let id;
   if (ex.rows[0]) {
     id = ex.rows[0].id;
-    await client.query('DELETE FROM supply_request_lines WHERE request_id = $1', [id]);
   } else {
     id = (await client.query(
-      'INSERT INTO supply_requests (location, deadline) VALUES ($1, $2::date) RETURNING id', [location, s.current]
+      `INSERT INTO supply_requests (location, deadline, status) VALUES ($1, $2::date, 'submitted') RETURNING id`, [location, saved.current]
     )).rows[0].id;
   }
-  for (let k = 0; k < lines.length; k += 1) {
-    const { item, qty } = lines[k];
-    await client.query(
-      `INSERT INTO supply_request_lines (request_id, item_id, item_name, pack_size, qty, sort_order) VALUES ($1, $2, $3, $4, $5, $6)`,
-      [id, item.id, item.name, item.pack_size, qty, k]
-    );
+  const existing = new Map((await client.query(
+    'SELECT id, item_id FROM supply_request_lines WHERE request_id = $1 AND item_id IS NOT NULL', [id]
+  )).rows.map(x => [x.item_id, x.id]));
+  let order = (await client.query('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM supply_request_lines WHERE request_id = $1', [id])).rows[0].n;
+  for (const { item, qty } of saved.lines) {
+    const lineId = existing.get(item.id);
+    if (lineId) {
+      await client.query(
+        `UPDATE supply_request_lines SET qty = qty + $2, approved_qty = CASE WHEN approved_qty IS NULL THEN NULL ELSE approved_qty + $2 END WHERE id = $1`,
+        [lineId, qty]
+      );
+    } else {
+      await client.query(
+        `INSERT INTO supply_request_lines (request_id, item_id, item_name, pack_size, qty, sort_order) VALUES ($1, $2, $3, $4, $5, $6)`,
+        [id, item.id, item.name, item.pack_size, qty, order]
+      );
+      order += 1;
+    }
   }
-  if (submit) {
-    await client.query(`UPDATE supply_requests SET status = 'submitted', submitted_at = NOW(), updated_at = NOW() WHERE id = $1`, [id]);
-  } else {
-    await client.query('UPDATE supply_requests SET updated_at = NOW() WHERE id = $1', [id]);
-  }
+  await client.query(
+    `UPDATE supply_requests SET status = 'submitted', submitted_at = NOW(), auto_submitted = FALSE, approved_at = NULL, updated_at = NOW() WHERE id = $1`,
+    [id]
+  );
+  await client.query('DELETE FROM supply_store_drafts WHERE location = $1', [location]);
   return null;
 }
 
@@ -849,7 +905,10 @@ for (const [path, submit] of [['/store/draft', false], ['/store/submit', true]])
     try {
       await client.query('BEGIN');
       await client.query("SELECT pg_advisory_xact_lock(hashtext('store_supply_cycle'))"); // not while a cycle closes
-      const err = await saveDraft(client, location, req.body && req.body.lines, submit);
+      const r = submit
+        ? await submitDraft(client, location, req.body && req.body.lines)
+        : await saveDraft(client, location, req.body && req.body.lines);
+      const err = r && r.error ? r : null;
       if (err) { await client.query('ROLLBACK'); return res.status(err.status).json({ error: err.error }); }
       await client.query('COMMIT');
       res.json(await storeView(location));

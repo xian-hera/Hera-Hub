@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Page, BlockStack, InlineStack, Text, Banner, Card } from '@shopify/polaris';
 import { useNavigate } from 'react-router-dom';
 import { getManagerLocation } from '../../accountMemory';
-import { api, deadlineText, shortDate, SUBDUED } from '../warehouse/supplyShared';
+import { api, deadlineText, shortDate, SUBDUED, ConfirmBox } from '../warehouse/supplyShared';
 
 // Store › Tasks › Store Supply (2026-11-09, Hera — claude/STORE_SUPPLY_SPEC.md).
 // Left: WH's items by group (collapsible), + adds one to Selected. Right:
@@ -12,16 +12,23 @@ import { api, deadlineText, shortDate, SUBDUED } from '../warehouse/supplyShared
 // automatically when the deadline closes (services/storeSupply.rollCycle), so
 // the store can keep adding until then. A request submitted earlier (before
 // this change) is still shown read-only until the deadline closes.
+// 2026-12-03 (Hera — claude/STORE_SUPPLY_SUBMIT.md): the store submits by
+// hand again. + adds an item to Request (autosaved, not submitted); Submit
+// sends the Request items to WH (Supply Requests › Next Batch, so WH can
+// prepare early) and moves them to Submitted, read-only. The store can submit
+// more until the deadline; what it has not submitted stays in Request for the
+// next cycle. Max is per cycle (what is still allowed after earlier submits).
 // Look (2026-11-10, Hera): same as the other Hub pages — Polaris Card /
 // Text / Button, 13 px text, thin card borders (not the mockup's sizes).
 
 const GREEN = '#40d37f'; // + button (2026-11-10, Hera; was #008060)
 const RED = '#d72c0d';
 
-const subLine = (packSize, max, maxRed) => {
+// more = some of this item was already submitted this cycle → "Max {n} more"
+const subLine = (packSize, max, maxRed, more) => {
   const parts = [];
   if (packSize) parts.push(<span key="p">1 = {packSize}</span>);
-  if (max != null) parts.push(<span key="m" style={maxRed ? { color: RED, fontWeight: 600 } : undefined}>Max {max}</span>);
+  if (max != null) parts.push(<span key="m" style={maxRed ? { color: RED, fontWeight: 600 } : undefined}>Max {max}{more ? ' more' : ''}</span>);
   return parts.length ? parts.reduce((acc, p, i) => (i ? [...acc, <span key={`d${i}`}> · </span>, p] : [p]), []) : null;
 };
 
@@ -46,7 +53,7 @@ const CARD = {
   boxSizing: 'border-box', minHeight: 52, display: 'flex', alignItems: 'center', gap: 8, fontSize: 13,
 };
 
-function SelectedCard({ line, onQty, onRemove }) {
+function SelectedCard({ line, onQty, onRemove, more }) {
   const atMax = line.max != null && line.qty >= line.max;
   const [txt, setTxt] = useState(String(line.qty));
   useEffect(() => { setTxt(String(line.qty)); }, [line.qty]);
@@ -64,7 +71,7 @@ function SelectedCard({ line, onQty, onRemove }) {
         style={{ position: 'absolute', top: 2, right: 4, border: 'none', background: 'none', color: RED, fontSize: 16, fontWeight: 600, cursor: 'pointer', padding: 2, lineHeight: 1 }}>×</button>
       <div style={{ fontWeight: 600, wordBreak: 'break-word', paddingRight: 18 }}>{line.name}</div>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-      <div style={{ fontSize: 12, color: SUBDUED, minWidth: 0 }}>{subLine(line.packSize, line.max, atMax || line.capped)}</div>
+      <div style={{ fontSize: 12, color: SUBDUED, minWidth: 0 }}>{subLine(line.packSize, line.max, atMax || line.capped, more)}</div>
       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: '0 0 auto' }}>
         <button type="button" aria-label="Less" disabled={line.qty <= 1} onClick={() => onQty(line.qty - 1)}
           style={{ ...ROUND, background: line.qty <= 1 ? '#efefef' : '#e3e3e3', color: line.qty <= 1 ? '#c4c4c4' : '#303030' }}>−</button>
@@ -91,11 +98,13 @@ function ManagerStoreSupply() {
   const [saveState, setSaveState] = useState(''); // '' | 'saving' | 'saved'
   const saveTimer = useRef(null);
   const pending = useRef(null);
+  const [confirmSubmit, setConfirmSubmit] = useState(false); // Submit (2026-12-03)
+  const [submitting, setSubmitting] = useState(false);
 
   const apply = useCallback((d) => {
     setView(d);
-    if (d.request && d.request.status === 'draft') setLines(d.request.lines);
-    else if (!d.request || d.request.status === 'none') setLines([]);
+    // the Request area (not submitted yet) — 2026-12-03 always a draft list
+    setLines((d.request && d.request.lines) || []);
     setOpen(prev => (Object.keys(prev).length || !d.groups || !d.groups.length ? prev : { [d.groups[0].id]: true }));
   }, []);
 
@@ -125,6 +134,24 @@ function ManagerStoreSupply() {
 
   const back = () => { flush(); navigate('/manager?tab=tasks'); };
 
+  // Submit (2026-12-03, Hera): sends the Request items (the list on screen,
+  // so an autosave still waiting is included) and shows the page the server
+  // returns: Request empty, the items under Submitted.
+  const submit = async () => {
+    clearTimeout(saveTimer.current);
+    pending.current = null;
+    setSubmitting(true);
+    try {
+      apply(await api('POST', '/store/submit', { location, lines: lines.map(l => ({ itemId: l.itemId, qty: l.qty })) }));
+      setSaveState('');
+      setConfirmSubmit(false);
+    } catch (e) {
+      setError(e.message);
+      setConfirmSubmit(false);
+      load();
+    } finally { setSubmitting(false); }
+  };
+
   if (!location) {
     return <Page title="Store Supply" backAction={{ onAction: back }}><Banner tone="warning">Please select a location on Manager Home first.</Banner></Page>;
   }
@@ -133,7 +160,11 @@ function ManagerStoreSupply() {
   }
 
   const last = view.lastSubmission;
-  const submitted = view.request && (view.request.status === 'submitted' || view.request.status === 'approved');
+  // Submitted this cycle (read-only); was a "You have already submitted"
+  // banner + read-only list replacing the page until 2026-12-03.
+  const submittedLines = (view.submitted && view.submitted.lines) || [];
+  const submittedQty = new Map();
+  submittedLines.forEach(l => { if (l.itemId != null) submittedQty.set(l.itemId, (submittedQty.get(l.itemId) || 0) + l.qty); });
   const added = new Set(lines.map(l => l.itemId));
 
   return (
@@ -168,21 +199,6 @@ function ManagerStoreSupply() {
 
         {!view.setUp ? (
           <Text tone="subdued">Store Supply is not open yet.</Text>
-        ) : submitted ? (
-          <BlockStack gap="300">
-            <Banner tone="success">You have already submitted a request for this cycle. You can make a new one after the deadline.</Banner>
-            <div className="ss-grid">
-              {view.request.lines.map(l => (
-                <div key={`${l.itemId}-${l.name}`} style={CARD}>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontWeight: 600 }}>{l.name}</div>
-                    <div style={{ fontSize: 12, color: SUBDUED }}>{l.packSize ? `1 = ${l.packSize}` : ''}</div>
-                  </div>
-                  <span style={{ fontWeight: 600 }}>{l.qty}</span>
-                </div>
-              ))}
-            </div>
-          </BlockStack>
         ) : (
           <div className="ss-cols">
             {/* Items */}
@@ -206,14 +222,18 @@ function ManagerStoreSupply() {
                             // item, "Out of Stock" instead of the pack size, can't
                             // be requested; the server lists them last.
                             const out = it.status === 'out_of_stock';
-                            const grey = isAdded || out;
+                            // Max used up by this cycle's submits (2026-12-03)
+                            const full = !out && it.max === 0;
+                            const grey = isAdded || out || full;
                             return (
                               <div key={it.id} style={{ ...CARD, ...(grey ? { background: 'transparent', borderColor: '#e3e3e3' } : {}) }}>
                                 <div style={{ flex: 1, minWidth: 0, color: grey ? '#8a8a8a' : '#303030' }}>
                                   <div style={{ fontWeight: 600, wordBreak: 'break-word' }}>{it.name}</div>
-                                  <div style={{ fontSize: 12, color: grey ? '#b5b5b5' : SUBDUED }}>{out ? 'Out of Stock' : subLine(it.packSize, it.max)}</div>
+                                  <div style={{ fontSize: 12, color: grey ? '#b5b5b5' : SUBDUED }}>{out ? 'Out of Stock' : subLine(it.packSize, it.maxTotal != null ? it.maxTotal : it.max)}</div>
                                 </div>
-                                {out ? null : isAdded ? (
+                                {out ? null : full ? (
+                                  <span style={{ color: '#8a8a8a', fontSize: 12 }}>Max reached</span>
+                                ) : isAdded ? (
                                   <span style={{ color: '#8a8a8a', fontSize: 12 }}>Added</span>
                                 ) : (
                                   <button type="button" aria-label={`Add ${it.name}`}
@@ -238,29 +258,62 @@ function ManagerStoreSupply() {
 
             {/* Selected */}
             <BlockStack gap="200">
-              {/* "Selected" → "Request", no Submit Request button (2026-11-10, Hera) */}
+              {/* "Selected" → "Request" (2026-11-10, Hera). Submit button back on
+                  2026-12-03 (Hera), top-right, black. */}
               <BlockStack gap="100">
-                <InlineStack gap="200" blockAlign="center">
-                  <Text variant="headingMd" as="span">Request</Text>
-                  {saveState && <span style={{ fontSize: 12, color: SUBDUED }}>{saveState === 'saving' ? 'Saving...' : 'Saved'}</span>}
+                <InlineStack align="space-between" blockAlign="center" gap="200">
+                  <InlineStack gap="200" blockAlign="center">
+                    <Text variant="headingMd" as="span">Request</Text>
+                    {saveState && <span style={{ fontSize: 12, color: SUBDUED }}>{saveState === 'saving' ? 'Saving...' : 'Saved'}</span>}
+                  </InlineStack>
+                  <button type="button" disabled={lines.length === 0 || submitting} onClick={() => setConfirmSubmit(true)}
+                    style={{
+                      border: 'none', borderRadius: 8, padding: '7px 18px', font: 'inherit', fontSize: 13, fontWeight: 650,
+                      background: lines.length === 0 ? '#d4d4d4' : '#000', color: '#fff',
+                      cursor: lines.length === 0 ? 'default' : 'pointer', touchAction: 'manipulation',
+                    }}>Submit</button>
                 </InlineStack>
-                <Text as="p" tone="subdued">Full request will be submitted automatically at the deadline. If you have urgent need, contact warehouse directly.</Text>
+                {/* was "Full request will be submitted automatically at the deadline. If you have urgent need, contact warehouse directly." (until 2026-12-03) */}
+                <Text as="p" tone="subdued">You can always add new request and Submit for current supply cycle (until next deadline), once submitted, you can not modify it.</Text>
               </BlockStack>
               {lines.length === 0 ? (
                 <Text tone="subdued">Nothing selected yet. Tap + on an item to add it.</Text>
               ) : (
                 <div className="ss-grid">
                   {lines.map((l, i) => (
-                    <SelectedCard key={l.itemId} line={l}
+                    <SelectedCard key={l.itemId} line={l} more={submittedQty.has(l.itemId)}
                       onQty={(n) => change(lines.map((x, j) => (j === i ? { ...x, qty: n, capped: false } : x)))}
                       onRemove={() => change(lines.filter((_, j) => j !== i))} />
                   ))}
                 </div>
               )}
+
+              {/* Submitted this cycle (2026-12-03, Hera) — read-only */}
+              {submittedLines.length > 0 && (
+                <BlockStack gap="200">
+                  <div style={{ marginTop: 12 }}><Text variant="headingMd" as="h3">Submitted</Text></div>
+                  <div className="ss-grid">
+                    {submittedLines.map(l => (
+                      <div key={`${l.itemId}-${l.name}`} style={CARD}>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontWeight: 600, wordBreak: 'break-word' }}>{l.name}</div>
+                          {l.packSize && <div style={{ fontSize: 12, color: SUBDUED }}>1 = {l.packSize}</div>}
+                        </div>
+                        <span style={{ fontWeight: 650, fontSize: 16 }}>{l.qty}</span>
+                      </div>
+                    ))}
+                  </div>
+                </BlockStack>
+              )}
             </BlockStack>
           </div>
         )}
       </BlockStack>
+
+      <ConfirmBox open={confirmSubmit} busy={submitting} title="Submit Request?" confirmLabel="Submit"
+        onCancel={() => setConfirmSubmit(false)} onConfirm={submit}>
+        {lines.length} item{lines.length === 1 ? '' : 's'} will be sent to the warehouse. Once submitted, you can not modify them.
+      </ConfirmBox>
 
       <div className="mobile-bottom-safe-area" aria-hidden="true" />
     </Page>

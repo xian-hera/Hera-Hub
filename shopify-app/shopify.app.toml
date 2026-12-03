@@ -34,3 +34,11 @@ subpath = "hera-tryon"
 
 [auth]
 redirect_urls = [ "https://hera-inventory.onrender.com/auth/callback" ]
+
+# Network access declaration (2026-12-01, required by Shopify for apps that run
+# on the online store). The storefront code (theme app extension "hera-swatch":
+# swatch + wig try-on app embeds) only loads Shopify-served files and talks to
+# the Hub through the app proxy (/apps/hera-tryon); try-on results come back as
+# data: URLs. So there is no external server to declare.
+[network_access]
+allowed_sources = []

@@ -10,6 +10,10 @@
 //   supply_requests — one per store per deadline: 'draft' (Store still
 //     choosing) → 'submitted' → 'approved' (WH). auto_submitted = submitted by
 //     the cycle close.
+//     Since 2026-12-03 the store submits by hand, as often as it likes in a
+//     cycle: each Submit adds its items to this request ('draft' is no longer
+//     used — the unsubmitted list is supply_store_drafts, below), and the
+//     cycle close no longer auto-submits anything.
 //   supply_request_lines — the items of a request. item_name / pack_size are
 //     a snapshot (kept when WH renames or deletes the item later); qty =
 //     what the store asked; approved_qty = WH's changed qty (NULL = unchanged).
@@ -114,6 +118,40 @@ async function ensureStoreSupplyTables(client) {
   await client.query('ALTER TABLE wh_tasks ADD COLUMN IF NOT EXISTS supply_request_id INTEGER REFERENCES supply_requests(id) ON DELETE CASCADE');
   await client.query('ALTER TABLE wh_tasks ADD COLUMN IF NOT EXISTS supply_deducted_at TIMESTAMPTZ');
   await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_wh_tasks_supply ON wh_tasks (supply_request_id) WHERE kind = 'supply'`);
+  // Store submits by hand (2026-12-03, Hera — claude/STORE_SUPPLY_SUBMIT.md):
+  // the store's Request area (not submitted yet) lives here, one row per
+  // store + item, NOT tied to a deadline — what is left unsubmitted at a
+  // deadline simply stays for the next cycle. supply_requests / _lines now
+  // only ever hold what the store submitted (so every WH view, the Shopping
+  // List and the Schedule tasks see submitted items only).
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS supply_store_drafts (
+      id         SERIAL PRIMARY KEY,
+      location   TEXT NOT NULL,
+      item_id    INTEGER NOT NULL REFERENCES supply_items(id) ON DELETE CASCADE,
+      qty        INTEGER NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (location, item_id)
+    )
+  `);
+  await moveLegacyDrafts(client);
 }
 
-module.exports = { ensureStoreSupplyTables };
+// Requests still in 'draft' status (the store's list from before
+// 2026-12-03) → their items move to supply_store_drafts (the store's Request
+// area), and the draft request is dropped. Idempotent; also run by the cycle
+// close (services/storeSupply.rollCycle) so no draft request is ever
+// auto-submitted again.
+async function moveLegacyDrafts(db) {
+  await db.query(
+    `INSERT INTO supply_store_drafts (location, item_id, qty, sort_order)
+     SELECT r.location, l.item_id, l.qty, l.sort_order
+       FROM supply_requests r JOIN supply_request_lines l ON l.request_id = r.id
+      WHERE r.status = 'draft' AND l.item_id IS NOT NULL AND l.qty > 0
+     ON CONFLICT (location, item_id) DO NOTHING`
+  );
+  await db.query(`DELETE FROM supply_requests WHERE status = 'draft'`);
+}
+
+module.exports = { ensureStoreSupplyTables, moveLegacyDrafts };

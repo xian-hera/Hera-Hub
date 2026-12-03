@@ -6,12 +6,13 @@
 // The deadline day itself still counts: a deadline of the 4th closes when the
 // 5th starts (Toronto time). rollCycle() closes every deadline that has
 // passed, in order:
-//   • drafts of that deadline with at least one item are submitted
-//     (auto_submitted); empty drafts are dropped;
+//   • (until 2026-12-03 drafts were submitted here, auto_submitted; now the
+//     store submits by hand and unsubmitted items stay for the next cycle);
 //   • Next becomes Current; the new Next = Current + N weeks (Auto) or the
 //     same gap as the cycle that just closed (Manual; WH can change it).
 // It runs before every Store Supply API answer and every 10 minutes.
 const { pool } = require('../database/init');
+const { moveLegacyDrafts } = require('../database/storeSupplySchema');
 
 const TZ = 'America/Toronto';
 const KEY = 'store_supply';
@@ -56,14 +57,11 @@ async function rollCycle() {
     while (s.current < today && guard < 200) {
       guard += 1;
       const closing = s.current;
-      // drafts with items → submitted by the cycle close; empty drafts dropped
-      await client.query(
-        `UPDATE supply_requests r SET status = 'submitted', submitted_at = NOW(), auto_submitted = TRUE, updated_at = NOW()
-          WHERE r.deadline = $1::date AND r.status = 'draft'
-            AND EXISTS (SELECT 1 FROM supply_request_lines l WHERE l.request_id = r.id)`,
-        [closing]
-      );
-      await client.query(`DELETE FROM supply_requests WHERE deadline = $1::date AND status = 'draft'`, [closing]);
+      // Until 2026-12-03 the store's draft was submitted here (auto_submitted).
+      // Now the store submits by hand and what it has not submitted stays in
+      // its Request area for the next cycle (supply_store_drafts) — a
+      // leftover 'draft' request (from before the change) is moved there.
+      await moveLegacyDrafts(client);
       await client.query(
         `INSERT INTO supply_deadlines (deadline, closed_at) VALUES ($1::date, NOW())
          ON CONFLICT (deadline) DO UPDATE SET closed_at = COALESCE(supply_deadlines.closed_at, NOW())`,
