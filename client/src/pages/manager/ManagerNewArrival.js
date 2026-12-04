@@ -8,6 +8,10 @@
 // SKU — "└ Color Blonde  Length 20"" with its own New until. A product whose
 // SKUs are split shows up in both tabs with only that tab's SKUs. Products
 // without options show New until on the product line, as before.
+// 2026-12-04 (Hera): the page got very long. Each type card now starts
+// folded — only its first product shows, with "Show all N products" to
+// unfold (header click too) — and each product's SKU lines start folded
+// behind "N variants" (a product with a single SKU line shows it as before).
 import React, { useState, useEffect, useCallback } from 'react';
 import { Page, Card, BlockStack, InlineStack, Text, Tabs, Banner, Spinner, Divider, Box } from '@shopify/polaris';
 import { useNavigate } from 'react-router-dom';
@@ -45,8 +49,32 @@ function VariantLine({ v }) {
   );
 }
 
+// Chevron for the fold toggles (2026-12-04).
+function Chevron({ open }) {
+  return (
+    <svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="#6d7175" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flex: '0 0 auto' }}>
+      {open ? <path d="M3 9l4-4 4 4" /> : <path d="M3 5l4 4 4-4" />}
+    </svg>
+  );
+}
+
+const LINK_BTN = {
+  border: 'none', background: 'none', padding: '4px 0', cursor: 'pointer', font: 'inherit', color: '#005bd3',
+  display: 'inline-flex', alignItems: 'center', gap: 6, touchAction: 'manipulation',
+};
+
+// New until of folded SKU lines: one date, or earliest – latest.
+function newUntilRange(variants) {
+  const ds = variants.map(v => v.newUntil).filter(Boolean).sort();
+  if (!ds.length) return 'TBD';
+  return ds[0] === ds[ds.length - 1] ? ds[0] : `${ds[0]} – ${ds[ds.length - 1]}`;
+}
+
 function ProductRow({ item, onOpenImage, first }) {
   const variants = item.hasOptions ? (item.variants || []) : [];
+  // SKU lines folded by default (2026-12-04, Hera); one line needs no fold.
+  const [open, setOpen] = useState(false);
+  const foldable = variants.length > 1;
   return (
     <div style={{ padding: '12px 0', borderTop: first ? 'none' : '1px solid #e1e3e5' }}>
     <div style={{ display: 'flex', gap: 12 }}>
@@ -77,7 +105,16 @@ function ProductRow({ item, onOpenImage, first }) {
     {variants.length > 0 && (
       // Lines start under the title (64px picture + 12px gap).
       <div style={{ paddingLeft: 76, marginTop: 6 }}>
-        {variants.map(v => <VariantLine key={v.id} v={v} />)}
+        {foldable && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button type="button" onClick={() => setOpen(o => !o)} aria-expanded={open} style={{ ...LINK_BTN, flex: 1, minWidth: 0 }}>
+              <span>{open ? 'Hide' : 'Show'} {variants.length} variants</span>
+              <Chevron open={open} />
+            </button>
+            {!open && <NewUntil value={newUntilRange(variants)} />}
+          </div>
+        )}
+        {(!foldable || open) && variants.map(v => <VariantLine key={v.id} v={v} />)}
       </div>
     )}
     </div>
@@ -91,6 +128,8 @@ function ManagerNewArrival() {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [image, setImage] = useState(null); // item whose picture is open
+  // Type cards unfolded, per tab ("available:BRAID" → true); all start folded (2026-12-04).
+  const [openTypes, setOpenTypes] = useState({});
 
   const load = useCallback(async () => {
     setError('');
@@ -124,19 +163,42 @@ function ManagerNewArrival() {
         {data && cards.length === 0 && (
           <Card><Text tone="subdued" alignment="center">No products.</Text></Card>
         )}
-        {cards.map(card => (
-          <Card key={card.type}>
-            <BlockStack gap="300">
-              <Text variant="headingSm" as="h2">{card.type}</Text>
-              <Divider />
-              <div>
-                {card.items.map((item, i) => (
-                  <ProductRow key={item.id} item={item} first={i === 0} onOpenImage={setImage} />
-                ))}
-              </div>
-            </BlockStack>
-          </Card>
-        ))}
+        {cards.map(card => {
+          // Folded: only the first (newest) product (2026-12-04, Hera).
+          const key = `${current.id}:${card.type}`;
+          const isOpen = !!openTypes[key];
+          const more = card.items.length > 1;
+          const shown = isOpen ? card.items : card.items.slice(0, 1);
+          const toggle = () => setOpenTypes(o => ({ ...o, [key]: !o[key] }));
+          return (
+            <Card key={key}>
+              <BlockStack gap="300">
+                <button type="button" onClick={more ? toggle : undefined} aria-expanded={more ? isOpen : undefined}
+                  style={{ border: 'none', background: 'none', padding: 0, font: 'inherit', textAlign: 'left', cursor: more ? 'pointer' : 'default', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, color: 'inherit' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 8 }}>
+                    <Text variant="headingSm" as="h2">{card.type}</Text>
+                    <Text variant="bodySm" as="span" tone="subdued">{card.items.length} product{card.items.length === 1 ? '' : 's'}</Text>
+                  </span>
+                  {more && <Chevron open={isOpen} />}
+                </button>
+                <Divider />
+                <div>
+                  {shown.map((item, i) => (
+                    <ProductRow key={item.id} item={item} first={i === 0} onOpenImage={setImage} />
+                  ))}
+                </div>
+                {more && (
+                  <div style={{ borderTop: '1px solid #e1e3e5', paddingTop: 4 }}>
+                    <button type="button" onClick={toggle} style={LINK_BTN}>
+                      <span>{isOpen ? 'Show less' : `Show all ${card.items.length} products`}</span>
+                      <Chevron open={isOpen} />
+                    </button>
+                  </div>
+                )}
+              </BlockStack>
+            </Card>
+          );
+        })}
       </BlockStack>
 
       {/* Large picture — tap anywhere to close. Bottom padding keeps it clear
