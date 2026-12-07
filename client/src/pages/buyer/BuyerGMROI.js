@@ -4,11 +4,23 @@
 // supplier metafield) → SKU (loaded when a supplier is opened). Company-wide
 // numbers only. GMROI = gross profit ÷ average inventory at cost, annualised.
 // Sorting a column sorts every level's rows among themselves; the Total row
-// stays on top. The department filter starts on the user's own group (ALL or
-// no group → every department). Server: routes/gmroi.js, services/gmroi.js.
+// stays on top. Server: routes/gmroi.js, services/gmroi.js.
+//
+// Filters (2026-12-07 rev. 2, Hera):
+//   Period · Department (starts on the user's own group; ALL / no group →
+//   every department) · Type (only the types of the chosen departments) ·
+//   Supplier (Supplier management's suppliers carrying one of the chosen
+//   types, + "Unknown supplier"; none ticked = ALL) · Discontinued
+//   (Include / Exclude / Only DC) · SKU min. avg. inventory · Find SKU.
+//   The Vendor filter was removed. Every column header and the min.
+//   inventory field explain themselves on hover. The table is at most
+//   1700 px wide, centred.
+// Row highlight (2026-12-07, Hera): clicking a row (any level, also in Find
+// SKU) highlights it so the eye keeps the line across the many columns;
+// clicking it again — or another row — moves / clears the highlight.
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
-  Page, Layout, Card, BlockStack, InlineStack, Text, Select, TextField, Banner, Button,
+  Page, Layout, Card, BlockStack, InlineStack, Text, Select, TextField, Banner, Button, Tooltip,
 } from '@shopify/polaris';
 import { useNavigate } from 'react-router-dom';
 import MultiSelectDropdown from '../../components/MultiSelectDropdown';
@@ -20,6 +32,8 @@ const RED = '#d72c0d';
 const GREEN = '#008060';
 const SKU_PAGE = 100;
 const UNASSIGNED_KEY = 'unassigned';
+const TABLE_MAX_WIDTH = 1700;
+const lc = (s) => String(s == null ? '' : s).trim().toLowerCase();
 
 // ── dates ────────────────────────────────────────────────────────────────────
 function addDays(iso, n) {
@@ -58,21 +72,39 @@ const fmtChange = (v) => {
   return `${v > 0 ? '▲' : '▼'} ${Math.abs(v).toFixed(2)}`;
 };
 
+// Header hover texts (2026-12-07, Hera: every column explains itself).
 const COLUMNS = [
-  { key: 'name', label: 'Name', align: 'left' },
-  { key: 'netSales', label: 'Net sales', fmt: fmtMoney },
-  { key: 'grossProfit', label: 'Gross profit', fmt: fmtMoney },
-  { key: 'gmPct', label: 'GM %', fmt: fmtPct },
-  { key: 'avgInv', label: 'Avg. inventory', fmt: fmtMoney, tip: 'Average of every day’s end-of-day inventory at cost' },
-  { key: 'endInv', label: 'End inventory', fmt: fmtMoney, tip: 'Inventory at cost on the last day of the period' },
-  { key: 'gmroi', label: 'GMROI', fmt: fmtRatio, tip: 'Gross profit ÷ average inventory, annualised' },
-  { key: 'gmroiChange', label: 'vs prev.', fmt: fmtChange, tip: 'Change of GMROI against the period of the same length just before' },
-  { key: 'invShare', label: 'Inv. share', fmt: fmtPct, tip: 'Share of the average inventory of the row above' },
-  { key: 'gpShare', label: 'GP share', fmt: fmtPct, tip: 'Share of the gross profit of the row above' },
-  { key: 'units', label: 'Units sold', fmt: fmtInt },
-  { key: 'daysOfInv', label: 'Days of inv.', fmt: fmtInt, tip: 'End inventory ÷ average daily cost of goods sold' },
-  { key: 'dcShare', label: 'DC share', fmt: fmtPct, tip: 'Share of the end inventory that is discontinued' },
+  { key: 'name', label: 'Name', align: 'left',
+    tip: 'Department (user group) → Supplier (the SKU’s main supplier, Supplier A) → SKU. Click ▸ to open a row.' },
+  { key: 'netSales', label: 'Net sales', fmt: fmtMoney,
+    tip: 'Sales in the period after discounts and returns, without taxes and shipping (Shopify “Net sales”).' },
+  { key: 'grossProfit', label: 'Gross profit', fmt: fmtMoney,
+    tip: 'Net sales − cost of goods sold. The cost is the cost per item at the moment of the sale (Shopify “Gross profit”). Freight and duties are not included.' },
+  { key: 'gmPct', label: 'GM %', fmt: fmtPct,
+    tip: 'Gross margin = Gross profit ÷ Net sales.' },
+  { key: 'avgInv', label: 'Avg. inventory', fmt: fmtMoney,
+    tip: 'Average inventory at cost: every day’s end-of-day inventory (units × cost per item, all locations), added up and divided by the number of days in the period.' },
+  { key: 'endInv', label: 'End inventory', fmt: fmtMoney,
+    tip: 'Inventory at cost (units × cost per item, all locations) at the end of the last day of the period.' },
+  { key: 'gmroi', label: 'GMROI', fmt: fmtRatio,
+    tip: 'Gross profit ÷ Avg. inventory, annualised (× 365 ÷ days in the period), so periods of any length compare. 2.00 = every $1 of inventory earns $2 of gross profit a year. Hover a value for the figure of the period itself.' },
+  { key: 'gmroiChange', label: 'vs prev.', fmt: fmtChange,
+    tip: 'GMROI minus the GMROI of the period of the same length just before (dates under the filters). “—” when that period starts before 2026-03-01.' },
+  { key: 'invShare', label: 'Inv. share', fmt: fmtPct,
+    tip: 'This row’s Avg. inventory ÷ the Avg. inventory of the row it belongs to (department of the total, supplier of its department, SKU of its supplier).' },
+  { key: 'gpShare', label: 'GP share', fmt: fmtPct,
+    tip: 'This row’s Gross profit ÷ the Gross profit of the row it belongs to (department of the total, supplier of its department, SKU of its supplier).' },
+  { key: 'units', label: 'Units sold', fmt: fmtInt,
+    tip: 'Units sold in the period minus units returned (Shopify “Net items sold”).' },
+  { key: 'daysOfInv', label: 'Days of inv.', fmt: fmtInt,
+    tip: 'End inventory ÷ average daily cost of goods sold in the period: how many days the stock lasts at the period’s selling pace.' },
+  { key: 'dcShare', label: 'DC share', fmt: fmtPct,
+    tip: 'Share of the End inventory (at cost) that is discontinued (custom.discontinued = true).' },
 ];
+
+const MIN_INV_TIP = 'Hides SKUs whose Avg. inventory (at cost) in the period is below this amount. '
+  + 'Only the SKU rows are hidden — department and supplier rows still count every SKU. '
+  + 'Use it to skip small SKUs whose GMROI jumps around. Empty = show every SKU.';
 
 function sortRows(rows, sort) {
   const dir = sort.dir === 'asc' ? 1 : -1;
@@ -96,11 +128,38 @@ function gmroiColor(v, th) {
   return undefined;
 }
 
+// Multi-select button text that never changes the box width (2026-12-07,
+// Hera: the Department box grew and wrapped the row as more were ticked).
+const countDisplay = (emptyLabel) => (selected, allValues) => {
+  if (!selected.length) return emptyLabel;
+  if (selected.length === allValues.length) return 'ALL';
+  return `${selected.length} selected`;
+};
+
 const th = { padding: '8px 10px', fontSize: 12, fontWeight: 600, color: SUBDUED, borderBottom: '1px solid #e1e3e5', whiteSpace: 'nowrap', cursor: 'pointer', userSelect: 'none', background: '#f7f7f7' };
 const td = { padding: '7px 10px', fontSize: 13, borderBottom: '1px solid #f1f1f1', whiteSpace: 'nowrap' };
 const BOX = { background: 'white', borderRadius: 12, boxShadow: '0 1px 0 rgba(0,0,0,0.07), 0 0 0 1px rgba(0,0,0,0.08)', overflowX: 'auto' };
 const toggleBtn = { border: 'none', background: 'none', cursor: 'pointer', padding: 0, width: 18, fontSize: 12, color: SUBDUED };
 const smallBtnStyle = { fontSize: 13, padding: '5px 12px', borderRadius: 8, minHeight: 32, border: '1px solid #c9cccf', background: 'white', cursor: 'pointer' };
+const dcBadge = { marginLeft: 6, fontSize: 11, padding: '1px 6px', borderRadius: 8, background: '#fde8e8', color: RED };
+const hintLabel = { borderBottom: '1px dotted #8a8a8a', cursor: 'help' };
+const HIGHLIGHT = '#dbeafe'; // clicked row
+
+function HeaderRow({ sort, onSort }) {
+  return (
+    <tr>
+      {COLUMNS.map(c => (
+        <th key={c.key} onClick={() => onSort(c.key)}
+          style={{ ...th, textAlign: c.align === 'left' ? 'left' : 'right', paddingLeft: c.key === 'name' ? 32 : 10 }}>
+          <Tooltip content={c.tip} dismissOnMouseOut preferredPosition="above" width="wide">
+            <span style={hintLabel}>{c.label}</span>
+          </Tooltip>
+          {sort.key === c.key ? (sort.dir === 'asc' ? ' ▲' : ' ▼') : ''}
+        </th>
+      ))}
+    </tr>
+  );
+}
 
 function BuyerGMROI() {
   const navigate = useNavigate();
@@ -110,8 +169,9 @@ function BuyerGMROI() {
   const [range, setRange] = useState(null); // { from, to }
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
-  const [depts, setDepts] = useState(null); // selected department keys
-  const [vendors, setVendors] = useState([]);
+  const [depts, setDepts] = useState(null);   // selected department keys
+  const [types, setTypes] = useState(null);   // selected types (null = all of the departments)
+  const [suppliers, setSuppliers] = useState([]); // selected supplier names ([] = ALL)
   const [dc, setDc] = useState('all');
   const [minInvText, setMinInvText] = useState('');
   const [minInv, setMinInv] = useState(0);
@@ -121,7 +181,12 @@ function BuyerGMROI() {
   const [expanded, setExpanded] = useState(() => new Set());
   const [skuData, setSkuData] = useState({}); // supplierKey → { loading, rows, error, shown }
   const [sort, setSort] = useState({ key: 'avgInv', dir: 'desc' });
+  const [searchText, setSearchText] = useState('');
+  const [searchQ, setSearchQ] = useState('');
+  const [search, setSearch] = useState(null); // { loading, rows, error, more }
+  const [activeRow, setActiveRow] = useState(null); // key of the highlighted row
   const reqId = useRef(0);
+  const searchId = useRef(0);
 
   // ── meta (+ poll while the sync runs) ──────────────────────────────────────
   const loadMeta = useCallback(async () => {
@@ -148,8 +213,9 @@ function BuyerGMROI() {
 
   const dataFrom = meta && meta.status ? meta.status.dataFrom : null;
   const dataTo = meta && meta.status ? meta.status.dataTo : null;
+  const noType = (meta && meta.noType) || '__none__';
 
-  // department options + default selection (the user's group)
+  // ── Department ─────────────────────────────────────────────────────────────
   const deptOptions = useMemo(() => {
     if (!meta) return [];
     return [...meta.departments.map(d => ({ value: d.key, label: d.name })), { value: UNASSIGNED_KEY, label: 'Unassigned' }];
@@ -162,7 +228,51 @@ function BuyerGMROI() {
     setDepts(mine ? [mine.key] : deptOptions.map(o => o.value));
   }, [meta, depts, deptOptions]);
 
-  // period
+  // ── Type (only the chosen departments' types) ─────────────────────────────
+  const typeOptions = useMemo(() => {
+    if (!meta || !depts) return [];
+    const out = [];
+    const seen = new Set();
+    const add = (t) => {
+      const k = t === noType ? noType : lc(t);
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      out.push({ value: t, label: t === noType ? '(No type)' : t });
+    };
+    for (const d of meta.departments) if (depts.includes(d.key)) (d.types || []).forEach(add);
+    if (depts.includes(UNASSIGNED_KEY)) (meta.unassignedTypes || []).forEach(add);
+    return out;
+  }, [meta, depts, noType]);
+  const typeOptionsKey = typeOptions.map(o => o.value).join('|');
+
+  // a department change selects all of the new departments' types
+  useEffect(() => { setTypes(null); }, [typeOptionsKey]);
+  const selectedTypes = useMemo(
+    () => (types === null ? typeOptions.map(o => o.value) : types),
+    [types, typeOptions]
+  );
+  const allTypes = selectedTypes.length === typeOptions.length;
+
+  // ── Supplier (carrying one of the chosen types) ────────────────────────────
+  const supplierOptions = useMemo(() => {
+    if (!meta) return [];
+    const ts = new Set(selectedTypes.map(t => (t === noType ? noType : lc(t))));
+    return (meta.suppliers || [])
+      .filter(s => s.types === null || (s.types || []).some(t => ts.has(lc(t))))
+      .map(s => ({ value: s.name, label: s.name }));
+  }, [meta, selectedTypes, noType]);
+  const supplierOptionsKey = supplierOptions.map(o => o.value).join('|');
+
+  // drop ticked suppliers that are no longer offered
+  useEffect(() => {
+    setSuppliers(sel => {
+      const ok = new Set(supplierOptions.map(o => o.value));
+      const next = sel.filter(s => ok.has(s));
+      return next.length === sel.length ? sel : next;
+    });
+  }, [supplierOptionsKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Period ─────────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!dataTo) return;
     if (preset === 'custom') {
@@ -184,17 +294,23 @@ function BuyerGMROI() {
     setRange({ from: maxDate(customFrom, dataFrom), to: customTo > dataTo ? dataTo : customTo });
   };
 
+  // shared query (period + Type + Supplier + DC); Department is added per call
   const filterQuery = useMemo(() => {
     const p = new URLSearchParams();
     if (range) { p.set('from', range.from); p.set('to', range.to); }
-    if (vendors.length) p.set('vendors', JSON.stringify(vendors));
+    if (!allTypes) p.set('types', JSON.stringify(selectedTypes));
+    if (suppliers.length) p.set('suppliers', JSON.stringify(suppliers));
     p.set('dc', dc);
     return p;
-  }, [range, vendors, dc]);
+  }, [range, allTypes, selectedTypes, suppliers, dc]);
+  const filterKey = filterQuery.toString();
+
+  const nothingChosen = depts !== null && (!depts.length || !selectedTypes.length);
 
   // ── summary ────────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!range || depts === null) return;
+    if (nothingChosen) { setSummary(null); return; }
     const id = ++reqId.current;
     const p = new URLSearchParams(filterQuery);
     p.set('depts', depts.join(','));
@@ -206,7 +322,7 @@ function BuyerGMROI() {
       .then(d => { if (id === reqId.current) setSummary(d); })
       .catch(e => { if (id === reqId.current) { setSummary(null); setError(e.message); } })
       .finally(() => { if (id === reqId.current) setLoading(false); });
-  }, [range, depts, filterQuery]);
+  }, [range, depts, filterKey, nothingChosen]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── SKUs of one supplier ───────────────────────────────────────────────────
   const loadSkus = useCallback((dept, sup) => {
@@ -240,6 +356,21 @@ function BuyerGMROI() {
     setSkuData({}); // the effect above loads the open suppliers again
   };
 
+  // ── Find SKU (2026-12-07, Hera: "how do I see one SKU's GMROI?") ──────────
+  useEffect(() => {
+    if (!searchQ || !range) { setSearch(null); return; }
+    const id = ++searchId.current;
+    setSearch(s => ({ ...(s || {}), loading: true, error: '' }));
+    const p = new URLSearchParams({ from: range.from, to: range.to, q: searchQ });
+    fetch(`/api/gmroi/search?${p.toString()}`)
+      .then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.error || 'Search failed.'); return d; })
+      .then(d => { if (id === searchId.current) setSearch({ loading: false, rows: d.rows, more: d.more, error: '' }); })
+      .catch(e => { if (id === searchId.current) setSearch({ loading: false, rows: [], error: e.message }); });
+  }, [searchQ, range]);
+
+  const runSearch = () => setSearchQ(searchText.trim());
+  const clearSearch = () => { setSearchText(''); setSearchQ(''); };
+
   const toggle = (key, onOpen) => {
     const opening = !expanded.has(key);
     setExpanded(prev => {
@@ -256,8 +387,18 @@ function BuyerGMROI() {
 
   const thresholds = (meta && meta.settings && meta.settings.thresholds) || {};
 
+  // props of a clickable, highlightable row
+  const rowProps = (key, base = {}) => ({
+    onClick: () => setActiveRow(a => (a === key ? null : key)),
+    style: {
+      ...base,
+      cursor: 'pointer',
+      ...(activeRow === key ? { background: HIGHLIGHT } : {}),
+    },
+  });
+
   // ── rows ───────────────────────────────────────────────────────────────────
-  const renderCells = (row, level, opts = {}) => COLUMNS.map((c, i) => {
+  const renderCells = (row, level, opts = {}) => COLUMNS.map((c) => {
     if (c.key === 'name') {
       return (
         <td key={c.key} style={{ ...td, paddingLeft: 10 + level * 22, fontWeight: level === 0 ? 650 : level === 1 ? 600 : 400, whiteSpace: 'normal', minWidth: 220 }}>
@@ -288,10 +429,17 @@ function BuyerGMROI() {
     );
   });
 
+  const skuLabel = (k) => (
+    <span>
+      {k.name}
+      {k.discontinued ? <span style={dcBadge}>DC</span> : null}
+    </span>
+  );
+
   const body = [];
   if (summary) {
     body.push(
-      <tr key="total" style={{ background: '#fafafa' }}>
+      <tr key="total" {...rowProps('total', { background: '#fafafa' })}>
         {renderCells(summary.total, 0, { label: 'Total' })}
       </tr>
     );
@@ -299,7 +447,7 @@ function BuyerGMROI() {
       const dOpen = expanded.has(d.key);
       const dTh = d.groupId ? thresholds[d.groupId] : null;
       body.push(
-        <tr key={d.key}>
+        <tr key={d.key} {...rowProps(d.key)}>
           {renderCells(d, 0, { toggle: () => toggle(d.key), open: dOpen, th: dTh, sub: `${d.suppliers.length} suppliers` })}
         </tr>
       );
@@ -307,7 +455,7 @@ function BuyerGMROI() {
       for (const s of sortRows(d.suppliers, sort)) {
         const sOpen = expanded.has(s.key);
         body.push(
-          <tr key={s.key}>
+          <tr key={s.key} {...rowProps(s.key)}>
             {renderCells(s, 1, {
               toggle: () => toggle(s.key, () => { if (!skuData[s.key]) loadSkus(d, s); }),
               open: sOpen, th: dTh, sub: `${fmtInt(s.skuCount)} SKUs`,
@@ -332,17 +480,8 @@ function BuyerGMROI() {
         }
         for (const k of rows.slice(0, sd.shown)) {
           body.push(
-            <tr key={k.key}>
-              {renderCells(k, 2, {
-                th: dTh,
-                label: (
-                  <span>
-                    {k.name}
-                    {k.discontinued ? <span style={{ marginLeft: 6, fontSize: 11, padding: '1px 6px', borderRadius: 8, background: '#fde8e8', color: RED }}>DC</span> : null}
-                  </span>
-                ),
-                sub: [k.barcode, k.vendor].filter(Boolean).join(' · '),
-              })}
+            <tr key={`${s.key}|${k.key}`} {...rowProps(`${s.key}|${k.key}`)}>
+              {renderCells(k, 2, { th: dTh, label: skuLabel(k), sub: [k.barcode, k.type].filter(Boolean).join(' · ') })}
             </tr>
           );
         }
@@ -404,7 +543,7 @@ function BuyerGMROI() {
               <Card>
                 <BlockStack gap="300">
                   <InlineStack gap="300" blockAlign="end" wrap>
-                    <div style={{ minWidth: 160 }}>
+                    <div style={{ width: 170 }}>
                       <Select label="Period" options={PRESETS} value={preset} onChange={setPreset} />
                     </div>
                     {preset === 'custom' && (
@@ -418,19 +557,47 @@ function BuyerGMROI() {
                         <Button onClick={applyCustom}>Apply</Button>
                       </>
                     )}
-                    <div style={{ minWidth: 180 }}>
-                      <MultiSelectDropdown label="Department" options={deptOptions} selected={depts || []} onChange={setDepts} placeholder="None" showSelectAll />
+                    <div style={{ width: 170 }}>
+                      <MultiSelectDropdown label="Department" options={deptOptions} selected={depts || []} onChange={setDepts}
+                        placeholder="None" showSelectAll formatDisplay={countDisplay('None')} />
                     </div>
-                    <div style={{ minWidth: 180, maxWidth: 260 }}>
-                      <MultiSelectDropdown label="Vendor" options={(meta && meta.vendors) || []} selected={vendors} onChange={setVendors} placeholder="ALL" />
+                    <div style={{ width: 170 }}>
+                      <MultiSelectDropdown label="Type" options={typeOptions} selected={selectedTypes} onChange={setTypes}
+                        placeholder="None" showSelectAll formatDisplay={countDisplay('None')} />
                     </div>
-                    <div style={{ minWidth: 170 }}>
+                    <div style={{ width: 200 }}>
+                      <MultiSelectDropdown label="Supplier" options={supplierOptions} selected={suppliers} onChange={setSuppliers}
+                        placeholder="ALL" formatDisplay={countDisplay('ALL')} />
+                    </div>
+                    <div style={{ width: 160 }}>
                       <Select label="Discontinued" value={dc} onChange={setDc}
-                        options={[{ label: 'All SKUs', value: 'all' }, { label: 'Only discontinued', value: 'only' }, { label: 'Exclude discontinued', value: 'exclude' }]} />
+                        options={[{ label: 'Include DC', value: 'all' }, { label: 'Exclude DC', value: 'exclude' }, { label: 'Only DC', value: 'only' }]} />
                     </div>
-                    <div style={{ width: 150 }}>
-                      <TextField label="SKU min. avg. inventory" type="number" prefix="$" value={minInvText} onChange={setMinInvText}
-                        onBlur={applyMinInv} autoComplete="off" />
+                  </InlineStack>
+                  <InlineStack gap="300" blockAlign="end" wrap>
+                    <div style={{ width: 190 }}>
+                      <TextField
+                        label={(
+                          <Tooltip content={MIN_INV_TIP} dismissOnMouseOut width="wide">
+                            <span style={hintLabel}>SKU min. avg. inventory</span>
+                          </Tooltip>
+                        )}
+                        type="number" prefix="$" value={minInvText} onChange={setMinInvText}
+                        onBlur={applyMinInv} autoComplete="off"
+                      />
+                    </div>
+                    <div style={{ width: 320 }} onKeyDown={(e) => { if (e.key === 'Enter') runSearch(); }}>
+                      <TextField
+                        label={(
+                          <Tooltip content="Find one SKU by barcode, SKU or name and see its numbers for the chosen period. Searches every department and ignores the other filters. Press Enter." dismissOnMouseOut width="wide">
+                            <span style={hintLabel}>Find SKU</span>
+                          </Tooltip>
+                        )}
+                        placeholder="Barcode, SKU or name"
+                        value={searchText} onChange={setSearchText} autoComplete="off"
+                        clearButton onClearButtonClick={clearSearch}
+                        connectedRight={<Button onClick={runSearch}>Search</Button>}
+                      />
                     </div>
                   </InlineStack>
                   <Text tone="subdued" as="p" variant="bodySm">
@@ -442,6 +609,7 @@ function BuyerGMROI() {
               </Card>
             )}
 
+            {nothingChosen && dataTo && <Banner tone="info">Choose at least one department and one type.</Banner>}
             {error && <Banner tone="critical">{error}</Banner>}
           </BlockStack>
         </Layout.Section>
@@ -450,24 +618,53 @@ function BuyerGMROI() {
       {dataTo && (
         <div style={{ marginTop: 16 }}>
           <FullBleed>
-            <div style={BOX}>
-              {loading && !summary ? (
-                <div style={{ padding: 16 }}><Text tone="subdued">Loading...</Text></div>
-              ) : summary ? (
-                <table style={{ width: '100%', borderCollapse: 'collapse', opacity: loading ? 0.5 : 1 }}>
-                  <thead>
-                    <tr>
-                      {COLUMNS.map(c => (
-                        <th key={c.key} title={c.tip} onClick={() => onSort(c.key)}
-                          style={{ ...th, textAlign: c.align === 'left' ? 'left' : 'right', paddingLeft: c.key === 'name' ? 32 : 10 }}>
-                          {c.label}{sort.key === c.key ? (sort.dir === 'asc' ? ' ▲' : ' ▼') : ''}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>{body}</tbody>
-                </table>
-              ) : null}
+            <div style={{ maxWidth: TABLE_MAX_WIDTH, margin: '0 auto' }}>
+              {search && (
+                <div style={{ ...BOX, marginBottom: 16 }}>
+                  <div style={{ padding: '10px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid #e1e3e5' }}>
+                    <Text variant="headingSm" as="h3">Find SKU: “{searchQ}”</Text>
+                    <button type="button" style={smallBtnStyle} onClick={clearSearch}>Close</button>
+                  </div>
+                  {search.loading && !search.rows ? (
+                    <div style={{ padding: 12 }}><Text tone="subdued">Loading...</Text></div>
+                  ) : search.error ? (
+                    <div style={{ padding: 12, color: RED }}>{search.error}</div>
+                  ) : !search.rows.length ? (
+                    <div style={{ padding: 12, color: SUBDUED }}>No SKU found.</div>
+                  ) : (
+                    <table style={{ width: '100%', borderCollapse: 'collapse', opacity: search.loading ? 0.5 : 1 }}>
+                      <thead><HeaderRow sort={sort} onSort={onSort} /></thead>
+                      <tbody>
+                        {sortRows(search.rows, sort).map(k => (
+                          <tr key={k.key} {...rowProps(`search|${k.key}`)}>
+                            {renderCells(k, 0, {
+                              th: k.groupId ? thresholds[k.groupId] : null,
+                              label: skuLabel(k),
+                              sub: [k.barcode, `${k.deptName} › ${k.supplier}`].filter(Boolean).join(' · '),
+                            })}
+                          </tr>
+                        ))}
+                        {search.more && (
+                          <tr><td colSpan={COLUMNS.length} style={{ ...td, color: SUBDUED }}>Showing the first {search.rows.length} — type more to narrow it down.</td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              )}
+
+              {!nothingChosen && (
+                <div style={BOX}>
+                  {loading && !summary ? (
+                    <div style={{ padding: 16 }}><Text tone="subdued">Loading...</Text></div>
+                  ) : summary ? (
+                    <table style={{ width: '100%', borderCollapse: 'collapse', opacity: loading ? 0.5 : 1 }}>
+                      <thead><HeaderRow sort={sort} onSort={onSort} /></thead>
+                      <tbody>{body}</tbody>
+                    </table>
+                  ) : null}
+                </div>
+              )}
             </div>
           </FullBleed>
         </div>

@@ -577,11 +577,18 @@ function finalize(a, p, parent) {
   return out;
 }
 
-// filters: { vendors: [], dc: 'all'|'only'|'exclude', depts: [] (summary only; empty = all) }
+// filters: { vendors: [], types: [], suppliers: [], dc: 'all'|'only'|'exclude', depts: [] (summary only; empty = all) }
+// (2026-12-07, Hera: the page filters Department → Type → Supplier instead
+// of Vendor; the vendors filter is still accepted here but the page no longer
+// sends it.) types / suppliers are lower-case; empty = no limit.
+// NO_TYPE stands for a SKU without a product type.
+const NO_TYPE = '__none__';
 function passes(v, f) {
   if (f.dc === 'only' && !v.dc) return false;
   if (f.dc === 'exclude' && v.dc) return false;
   if (f.vendors && f.vendors.length && !f.vendors.includes(v.vendor || '')) return false;
+  if (f.types && f.types.length && !f.types.includes(lc(v.type) || NO_TYPE)) return false;
+  if (f.suppliers && f.suppliers.length && !f.suppliers.includes(lc(supplierKey(v)))) return false;
   return true;
 }
 
@@ -672,6 +679,92 @@ async function skus(from, to, deptKey, supplierName, filters, minAvgInv) {
   return { from: p.from, to: p.to, days: p.days, rows: out };
 }
 
+// Find SKUs by barcode / SKU / name (2026-12-07, Hera: "how do I see one
+// SKU's GMROI?"). Searches every department (only the excluded group's types
+// are left out) and ignores the page filters except the period. Shares are
+// against the SKU's own supplier row in its department. Max 50 results.
+async function search(from, to, q) {
+  const term = String(q || '').trim();
+  if (!term) return { rows: [] };
+  const like = `%${term.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
+  const r = await pool.query(
+    `SELECT variant_id, product_id, sku, barcode, custom_name, product_title, variant_title, product_status
+       FROM gmroi_variants
+      WHERE barcode ILIKE $1 OR sku ILIKE $1 OR custom_name ILIKE $1 OR product_title ILIKE $1
+      ORDER BY (barcode = $2 OR sku = $2) DESC, custom_name NULLS LAST
+      LIMIT 200`,
+    [like, term]
+  );
+  const p = await computePeriod(from, to);
+  const ctx = await departmentContext();
+  const names = new Map(ctx.departments.map(d => [d.key, d]));
+  const hits = [];
+  for (const i of r.rows) {
+    const id = String(i.variant_id);
+    const v = p.variants.get(id);
+    if (!v) continue;
+    const dk = deptKeyOf(v, ctx);
+    if (!dk) continue;
+    hits.push({ id, v, i, dk });
+    if (hits.length >= 50) break;
+  }
+  // supplier rows of the hits (for the shares)
+  const parents = new Map();
+  for (const h of hits) parents.set(`${h.dk}|${supplierKey(h.v)}`, emptyAgg());
+  for (const v of p.variants.values()) {
+    const dk = deptKeyOf(v, ctx);
+    if (!dk) continue;
+    const a = parents.get(`${dk}|${supplierKey(v)}`);
+    if (a) addTo(a, v);
+  }
+  const rows = hits.map(({ id, v, i, dk }) => {
+    const one = emptyAgg();
+    addTo(one, v);
+    const meta = names.get(dk);
+    const title = i.variant_title && i.variant_title !== 'Default Title' ? `${i.product_title || ''} - ${i.variant_title}` : i.product_title;
+    return {
+      key: `s${id}`, variantId: id, productId: i.product_id ? String(i.product_id) : null,
+      name: i.custom_name || title || `Variant ${id}`,
+      barcode: i.barcode || null, sku: i.sku || null, vendor: v.vendor, type: v.type,
+      discontinued: v.dc, status: i.product_status || null,
+      deptKey: dk, deptName: meta ? meta.name : UNASSIGNED.name, groupId: meta ? meta.id : null,
+      supplier: supplierKey(v),
+      ...finalize(one, p, parents.get(`${dk}|${supplierKey(v)}`)),
+    };
+  });
+  return { from: p.from, to: p.to, days: p.days, rows, more: r.rows.length >= 200 };
+}
+
+// Suppliers for the filter = Purchase Order › Supplier management
+// (po_suppliers: name + types carrying), plus "Unknown supplier" (SKUs with
+// no main supplier). The page shows only the suppliers carrying one of the
+// selected types. (2026-12-07, Hera)
+async function suppliers() {
+  const r = await pool.query('SELECT name, types_carrying FROM po_suppliers ORDER BY LOWER(name)');
+  return [
+    ...r.rows.map(x => ({ name: x.name, types: x.types_carrying || [] })),
+    { name: UNKNOWN_SUPPLIER, types: null }, // null = any type
+  ];
+}
+
+// Product types in the data (latest attributes) that are in no user group —
+// the Type choices of "Unassigned". NO_TYPE when some SKUs have no type.
+async function unassignedTypes(ctx) {
+  const r = await pool.query(
+    `SELECT DISTINCT product_type FROM (
+       SELECT DISTINCT ON (variant_id) product_type FROM gmroi_attr_seg ORDER BY variant_id, start_day DESC
+     ) x ORDER BY product_type NULLS LAST`
+  );
+  const out = [];
+  for (const x of r.rows) {
+    const t = lc(x.product_type);
+    if (!t) { out.push(NO_TYPE); continue; }
+    if (ctx.excludedTypes.has(t) || ctx.typeToDept.has(t)) continue;
+    out.push(x.product_type);
+  }
+  return out;
+}
+
 async function vendors() {
   const r = await pool.query(
     `SELECT DISTINCT vendor FROM (
@@ -685,7 +778,7 @@ module.exports = {
   DATA_START, OPENING_DAY, UNKNOWN_SUPPLIER,
   torontoToday, addDays, daysBetween, isIsoDate,
   runSync, getStatus, getSettings, saveSettings, loadGroups, departmentContext,
-  computePeriod, summary, skus, vendors, clearCache,
+  computePeriod, summary, skus, vendors, suppliers, unassignedTypes, search, clearCache, NO_TYPE,
   // for tests
   _finalize: finalize, _emptyAgg: emptyAgg, _addTo: addTo,
 };
