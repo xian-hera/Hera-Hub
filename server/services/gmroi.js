@@ -106,7 +106,18 @@ async function saveSettings(body) {
 }
 
 // ── ShopifyQL ────────────────────────────────────────────────────────────────
-async function shopifyql(q) {
+// Shopify limits how many reports may run per minute and answers "Rate
+// limited. Please retry later." (2026-12-07, first back-fill stopped on it).
+// So: at least `gapMs` between two ShopifyQL calls, and on a rate limit wait
+// (30 s, 60 s, 90 s … up to 10 tries) and slow down for the rest of the run.
+const MIN_GAP_MS = 1500;
+const MAX_GAP_MS = 8000;
+let gapMs = MIN_GAP_MS;
+let lastCallAt = 0;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const isRateLimit = (msg) => /rate.?limit|throttl|retry later|too many/i.test(String(msg || ''));
+
+async function shopifyqlOnce(q) {
   const data = await gql(
     `query($q: String!) { shopifyqlQuery(query: $q) { parseErrors tableData { columns { name } rows } } }`,
     { q }
@@ -115,6 +126,25 @@ async function shopifyql(q) {
   if (!r) throw new Error('ShopifyQL returned nothing (is the read_reports scope approved?)');
   if (r.parseErrors && r.parseErrors.length) throw new Error(`ShopifyQL: ${r.parseErrors.join('; ')}`);
   return (r.tableData && r.tableData.rows) || [];
+}
+
+async function shopifyql(q) {
+  for (let attempt = 1; ; attempt++) {
+    const wait = lastCallAt + gapMs - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastCallAt = Date.now();
+    try {
+      return await shopifyqlOnce(q);
+    } catch (e) {
+      if (!isRateLimit(e.message) || attempt >= 10) throw e;
+      gapMs = Math.min(MAX_GAP_MS, gapMs + 1000);
+      const pause = 30000 * attempt;
+      setStatus({ phase: `Shopify rate limit — waiting ${Math.round(pause / 1000)} s` });
+      console.log(`[gmroi] rate limited, waiting ${pause / 1000}s (gap now ${gapMs} ms)`);
+      await sleep(pause);
+      setStatus({ phase: 'Reading sales and inventory' });
+    }
+  }
 }
 
 async function fetchAllRows(base) {
@@ -331,6 +361,7 @@ async function syncDay(day, open) {
 async function runSync(reason) {
   if (running) return { skipped: true };
   running = true;
+  gapMs = MIN_GAP_MS;
   setStatus({ running: true, phase: 'Starting', day: null, startedAt: new Date().toISOString(), error: null });
   console.log(`[gmroi] sync start (${reason})`);
   try {
