@@ -131,6 +131,9 @@ const BuyerProductTypesSettings = lazyWithReload(() => import(/* webpackChunkNam
 const BuyerUserGroupSettings = lazyWithReload(() => import(/* webpackChunkName: "buyer" */ './pages/buyer/BuyerUserGroupSettings'));
 // Settings → Locations: Sync + location order (2026-10-22, Hera)
 const BuyerLocationsSettings = lazyWithReload(() => import(/* webpackChunkName: "buyer" */ './pages/buyer/BuyerLocationsSettings'));
+// Purchasing › GMROI (2026-12-07, Hera — claude/GMROI_SPEC.md)
+const BuyerGMROI = lazyWithReload(() => import(/* webpackChunkName: "buyer" */ './pages/buyer/BuyerGMROI'));
+const BuyerGMROISettings = lazyWithReload(() => import(/* webpackChunkName: "buyer" */ './pages/buyer/BuyerGMROISettings'));
 
 // Shown while a section file is downloading. Plain "Loading..." text, not a
 // Polaris Spinner — see claude/UI_RULES_READ_FIRST.md rule 1.
@@ -197,6 +200,8 @@ function App() {
           <Route path="/buyer/transfer/ongoing" element={<BuyerTransferOngoing />} />
           <Route path="/buyer/transfer/settings" element={<BuyerTransferSettings />} />
           <Route path="/buyer/transfer/:transferId" element={<BuyerTransferDetail />} />
+          <Route path="/buyer/gmroi" element={<BuyerGMROI />} />
+          <Route path="/buyer/gmroi/settings" element={<BuyerGMROISettings />} />
           </Route>
 
           {/* Warehouse — tabs since 2026-10-21 (WarehouseShell = header + tab bar

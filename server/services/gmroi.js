@@ -1,0 +1,660 @@
+// Purchasing › GMROI (2026-12-07, Hera — claude/GMROI_SPEC.md).
+//
+// GMROI = gross profit of the period ÷ average inventory at cost of the period
+// (average of every day's end-of-day value), shown annualised (× 365 ÷ days).
+// Company-wide only (no location split). Data from 2026-03-01 (the stores
+// moved to Shopify in Feb 2026); the 2026-02-28 inventory is the opening.
+//
+// SYNC (jobs/gmroiScheduler.js: 04:20 Toronto daily + shortly after boot)
+//   1. Variant attributes (all product statuses): type, vendor, main supplier
+//      (= the 1st supplier-name metafield of PO Settings, fallback
+//      custom.supplier_a_name), custom.discontinued, display fields.
+//      A new gmroi_attr_seg row only when a grouping attribute changed.
+//   2. Every day after the last synced one up to yesterday, in order:
+//      ShopifyQL `inventory` (end-of-day units + value per variant) and
+//      `sales` (net sales, COGS, gross profit, items per variant). Paged by
+//      5000 rows (LIMIT/OFFSET). Each day is written in ONE transaction
+//      together with the progress marker, so a restart resumes at the next
+//      day. The first run back-fills from 2026-02-28 (~2000 ShopifyQL calls,
+//      takes a while — the page shows the progress).
+//   Needs the read_reports scope.
+//
+// READ: computePeriod(from, to) builds per-variant numbers for a period and
+// the period before it (same length), cached for 15 min (cleared by a sync).
+// The routes group them department → supplier → SKU.
+
+const { pool } = require('../database/init');
+const { gql } = require('./shopifyGql');
+const { getSetting, setSetting } = require('./productData');
+
+const TZ = 'America/Toronto';
+const DATA_START = '2026-03-01';
+const OPENING_DAY = '2026-02-28';
+const PAGE = 5000;
+const STATE_KEY = 'gmroi_sync_state';
+const SETTINGS_KEY = 'gmroi_settings';
+const UNASSIGNED = { key: 'unassigned', name: 'Unassigned' };
+const UNKNOWN_SUPPLIER = 'Unknown supplier';
+
+// ── dates ────────────────────────────────────────────────────────────────────
+function torontoToday() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+}
+function addDays(iso, n) {
+  const [y, m, d] = iso.split('-').map(Number);
+  const t = new Date(Date.UTC(y, m - 1, d, 12));
+  t.setUTCDate(t.getUTCDate() + n);
+  return t.toISOString().slice(0, 10);
+}
+function daysBetween(a, b) { // inclusive
+  return Math.round((Date.parse(`${b}T12:00:00Z`) - Date.parse(`${a}T12:00:00Z`)) / 86400000) + 1;
+}
+function isIsoDate(s) {
+  return typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(`${s}T12:00:00Z`));
+}
+
+const lc = (s) => String(s == null ? '' : s).trim().toLowerCase();
+const toCents = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? Math.round(n * 100) : 0; };
+const toInt = (v) => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : 0; };
+const numericId = (gid) => { const m = String(gid || '').match(/(\d+)$/); return m ? m[1] : null; };
+
+// ── state / settings ─────────────────────────────────────────────────────────
+async function getState() { return (await getSetting(STATE_KEY, {})) || {}; }
+
+async function loadGroups() {
+  const r = await pool.query('SELECT id, name, types FROM user_groups ORDER BY LOWER(name) ASC, id ASC');
+  return r.rows;
+}
+
+// { excludedGroupId, thresholds } with the default excluded group = the one
+// named "Hide" (case-insensitive) when none was chosen yet.
+async function getSettings(groups) {
+  const v = (await getSetting(SETTINGS_KEY, {})) || {};
+  const gs = groups || await loadGroups();
+  let excludedGroupId = v.excludedGroupId === undefined ? undefined : v.excludedGroupId;
+  if (excludedGroupId === undefined) {
+    const hide = gs.find(g => lc(g.name) === 'hide');
+    excludedGroupId = hide ? hide.id : null;
+  }
+  if (excludedGroupId !== null && !gs.some(g => g.id === excludedGroupId)) excludedGroupId = null;
+  const thresholds = v.thresholds && typeof v.thresholds === 'object' ? v.thresholds : {};
+  return { excludedGroupId, thresholds };
+}
+
+async function saveSettings(body) {
+  const groups = await loadGroups();
+  const out = {};
+  if (body.excludedGroupId === null || body.excludedGroupId === '' || body.excludedGroupId === 'none') out.excludedGroupId = null;
+  else {
+    const id = parseInt(body.excludedGroupId, 10);
+    if (!groups.some(g => g.id === id)) throw new Error('Unknown group.');
+    out.excludedGroupId = id;
+  }
+  out.thresholds = {};
+  const th = body.thresholds && typeof body.thresholds === 'object' ? body.thresholds : {};
+  for (const [k, t] of Object.entries(th)) {
+    const num = (x) => (x === '' || x === null || x === undefined ? null : Number(x));
+    const low = num(t && t.low);
+    const high = num(t && t.high);
+    if ((low !== null && !Number.isFinite(low)) || (high !== null && !Number.isFinite(high))) throw new Error('Thresholds must be numbers.');
+    if (low !== null && high !== null && low > high) throw new Error('"Red below" must not be higher than "Green from".');
+    if (low !== null || high !== null) out.thresholds[k] = { low, high };
+  }
+  await setSetting(SETTINGS_KEY, out);
+  clearCache();
+  return getSettings(groups);
+}
+
+// ── ShopifyQL ────────────────────────────────────────────────────────────────
+async function shopifyql(q) {
+  const data = await gql(
+    `query($q: String!) { shopifyqlQuery(query: $q) { parseErrors tableData { columns { name } rows } } }`,
+    { q }
+  );
+  const r = data && data.shopifyqlQuery;
+  if (!r) throw new Error('ShopifyQL returned nothing (is the read_reports scope approved?)');
+  if (r.parseErrors && r.parseErrors.length) throw new Error(`ShopifyQL: ${r.parseErrors.join('; ')}`);
+  return (r.tableData && r.tableData.rows) || [];
+}
+
+async function fetchAllRows(base) {
+  const out = [];
+  for (let off = 0; ; off += PAGE) {
+    const rows = await shopifyql(`${base} LIMIT ${PAGE} OFFSET ${off}`);
+    for (const r of rows) out.push(r);
+    if (rows.length < PAGE) break;
+  }
+  return out;
+}
+
+// ── sync status (in memory, shown on the page) ───────────────────────────────
+let running = false;
+const status = { running: false, phase: null, day: null, startedAt: null, finishedAt: null, error: null };
+
+function setStatus(p) { Object.assign(status, p); }
+
+// ── 1. variant attributes ────────────────────────────────────────────────────
+function splitNk(nk) {
+  if (!nk || !String(nk).includes('.')) return null;
+  const s = String(nk); const i = s.indexOf('.');
+  return { namespace: s.slice(0, i), key: s.slice(i + 1) };
+}
+
+async function supplierMetafield() {
+  const groups = (await getSetting('po_metafield_groups', [])) || [];
+  const g = Array.isArray(groups) && groups[0] && groups[0].name;
+  const p = g && splitNk(g.namespaceKey);
+  if (p && /^[A-Za-z0-9_-]+$/.test(p.namespace) && /^[A-Za-z0-9_-]+$/.test(p.key)) {
+    return { level: g.type === 'product' ? 'product' : 'variant', ...p };
+  }
+  return { level: 'variant', namespace: 'custom', key: 'supplier_a_name' };
+}
+
+async function syncAttributes(day) {
+  const sm = await supplierMetafield();
+  const supField = `supplier: metafield(namespace: "${sm.namespace}", key: "${sm.key}") { value }`;
+  const query = `query($cursor: String) {
+    productVariants(first: 250, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id sku barcode title
+        cname: metafield(namespace: "custom", key: "name") { value }
+        dc: metafield(namespace: "custom", key: "discontinued") { value }
+        ${sm.level === 'variant' ? supField : ''}
+        product { id title productType vendor status ${sm.level === 'product' ? supField : ''} }
+      }
+    }
+  }`;
+
+  // latest grouping attributes per variant
+  const latest = new Map();
+  const r = await pool.query(
+    `SELECT DISTINCT ON (variant_id) variant_id, product_type, vendor, supplier, discontinued
+       FROM gmroi_attr_seg ORDER BY variant_id, start_day DESC`
+  );
+  for (const x of r.rows) latest.set(String(x.variant_id), x);
+
+  let cursor = null;
+  let count = 0;
+  for (;;) {
+    const data = await gql(query, { cursor });
+    const page = data && data.productVariants;
+    if (!page) break;
+    const vRows = { id: [], pid: [], sku: [], barcode: [], cname: [], ptitle: [], vtitle: [], pstatus: [] };
+    const aRows = { id: [], type: [], vendor: [], supplier: [], dc: [] };
+    for (const v of page.nodes) {
+      const id = numericId(v.id);
+      if (!id) continue;
+      const p = v.product || {};
+      const supRaw = sm.level === 'product' ? (p.supplier && p.supplier.value) : (v.supplier && v.supplier.value);
+      const supplier = String(supRaw || '').trim() || null;
+      const type = String(p.productType || '').trim() || null;
+      const vendor = String(p.vendor || '').trim() || null;
+      const dc = lc(v.dc && v.dc.value) === 'true';
+      vRows.id.push(id); vRows.pid.push(numericId(p.id)); vRows.sku.push(v.sku || null); vRows.barcode.push(v.barcode || null);
+      vRows.cname.push((v.cname && v.cname.value) || null); vRows.ptitle.push(p.title || null);
+      vRows.vtitle.push(v.title || null); vRows.pstatus.push(p.status || null);
+      const old = latest.get(id);
+      if (!old || old.product_type !== type || old.vendor !== vendor || old.supplier !== supplier || !!old.discontinued !== dc) {
+        aRows.id.push(id); aRows.type.push(type); aRows.vendor.push(vendor); aRows.supplier.push(supplier); aRows.dc.push(dc);
+        latest.set(id, { product_type: type, vendor, supplier, discontinued: dc });
+      }
+      count++;
+    }
+    if (vRows.id.length) {
+      await pool.query(
+        `INSERT INTO gmroi_variants (variant_id, product_id, sku, barcode, custom_name, product_title, variant_title, product_status, updated_at)
+         SELECT *, NOW() FROM unnest($1::bigint[], $2::bigint[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])
+         ON CONFLICT (variant_id) DO UPDATE SET product_id = EXCLUDED.product_id, sku = EXCLUDED.sku, barcode = EXCLUDED.barcode,
+           custom_name = EXCLUDED.custom_name, product_title = EXCLUDED.product_title, variant_title = EXCLUDED.variant_title,
+           product_status = EXCLUDED.product_status, updated_at = NOW()`,
+        [vRows.id, vRows.pid, vRows.sku, vRows.barcode, vRows.cname, vRows.ptitle, vRows.vtitle, vRows.pstatus]
+      );
+    }
+    if (aRows.id.length) {
+      await pool.query(
+        `INSERT INTO gmroi_attr_seg (variant_id, start_day, product_type, vendor, supplier, discontinued)
+         SELECT u.id, $1::date, u.t, u.v, u.s, u.d FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[], $6::boolean[]) AS u(id, t, v, s, d)
+         ON CONFLICT (variant_id, start_day) DO UPDATE SET product_type = EXCLUDED.product_type, vendor = EXCLUDED.vendor,
+           supplier = EXCLUDED.supplier, discontinued = EXCLUDED.discontinued`,
+        [day, aRows.id, aRows.type, aRows.vendor, aRows.supplier, aRows.dc]
+      );
+    }
+    setStatus({ phase: `Reading products (${count})` });
+    if (!page.pageInfo.hasNextPage) break;
+    cursor = page.pageInfo.endCursor;
+  }
+  return count;
+}
+
+// ── 2. one day of inventory + sales ──────────────────────────────────────────
+async function loadOpenSegments() {
+  const r = await pool.query('SELECT variant_id, units, value_cents FROM gmroi_inv_seg WHERE end_day IS NULL');
+  const m = new Map();
+  for (const x of r.rows) m.set(String(x.variant_id), { units: Number(x.units), value: Number(x.value_cents) });
+  return m;
+}
+
+async function syncDay(day, open) {
+  const inv = await fetchAllRows(
+    `FROM inventory SHOW ending_inventory_units, ending_inventory_value GROUP BY product_variant_id ` +
+    `HAVING ending_inventory_units != 0 SINCE ${day} UNTIL ${day} ORDER BY product_variant_id ASC`
+  );
+  const sales = day >= DATA_START ? await fetchAllRows(
+    `FROM sales SHOW net_sales, cost_of_goods_sold, gross_profit, net_items_sold GROUP BY product_variant_id ` +
+    `SINCE ${day} UNTIL ${day} ORDER BY product_variant_id ASC`
+  ) : [];
+
+  // inventory → segment changes
+  const seen = new Map();
+  for (const row of inv) {
+    const id = row.product_variant_id == null ? null : String(row.product_variant_id);
+    if (!id || !/^\d+$/.test(id)) continue;
+    const prev = seen.get(id);
+    const units = toInt(row.ending_inventory_units) + (prev ? prev.units : 0);
+    const value = toCents(row.ending_inventory_value) + (prev ? prev.value : 0);
+    seen.set(id, { units, value });
+  }
+  const close = [];
+  const ins = { id: [], units: [], value: [] };
+  for (const [id, cur] of seen) {
+    const o = open.get(id);
+    if (o && o.units === cur.units && o.value === cur.value) continue;
+    if (o) close.push(id);
+    ins.id.push(id); ins.units.push(cur.units); ins.value.push(cur.value);
+  }
+  for (const id of open.keys()) if (!seen.has(id)) close.push(id);
+
+  // sales rows
+  const s = { id: [], ns: [], cogs: [], gp: [], units: [] };
+  const sIdx = new Map();
+  for (const row of sales) {
+    const id = row.product_variant_id == null ? null : String(row.product_variant_id);
+    if (!id || !/^\d+$/.test(id)) continue;
+    const ns = toCents(row.net_sales); const cogs = toCents(row.cost_of_goods_sold);
+    const gp = toCents(row.gross_profit); const u = toInt(row.net_items_sold);
+    if (!ns && !cogs && !gp && !u) continue;
+    if (sIdx.has(id)) {
+      const i = sIdx.get(id);
+      s.ns[i] += ns; s.cogs[i] += cogs; s.gp[i] += gp; s.units[i] += u;
+    } else {
+      sIdx.set(id, s.id.length);
+      s.id.push(id); s.ns.push(ns); s.cogs.push(cogs); s.gp.push(gp); s.units.push(u);
+    }
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    if (close.length) {
+      await client.query(
+        `UPDATE gmroi_inv_seg SET end_day = $1::date WHERE end_day IS NULL AND variant_id = ANY($2::bigint[])`,
+        [addDays(day, -1), close]
+      );
+    }
+    if (ins.id.length) {
+      await client.query(
+        `INSERT INTO gmroi_inv_seg (variant_id, start_day, end_day, units, value_cents)
+         SELECT u.id, $1::date, NULL, u.n, u.v FROM unnest($2::bigint[], $3::int[], $4::bigint[]) AS u(id, n, v)
+         ON CONFLICT (variant_id, start_day) DO UPDATE SET end_day = NULL, units = EXCLUDED.units, value_cents = EXCLUDED.value_cents`,
+        [day, ins.id, ins.units, ins.value]
+      );
+    }
+    await client.query('DELETE FROM gmroi_sales_daily WHERE day = $1::date', [day]);
+    if (s.id.length) {
+      await client.query(
+        `INSERT INTO gmroi_sales_daily (day, variant_id, net_sales_cents, cogs_cents, gp_cents, units)
+         SELECT $1::date, u.id, u.ns, u.c, u.g, u.n FROM unnest($2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::int[]) AS u(id, ns, c, g, n)`,
+        [day, s.id, s.ns, s.cogs, s.gp, s.units]
+      );
+    }
+    const state = (await client.query(`SELECT value FROM app_settings WHERE key = $1`, [STATE_KEY])).rows[0];
+    const next = { ...((state && state.value) || {}), lastDay: day };
+    await client.query(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [STATE_KEY, JSON.stringify(next)]
+    );
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+
+  // the in-memory open segments now match the database
+  for (const id of close) open.delete(id);
+  ins.id.forEach((id, i) => open.set(id, { units: ins.units[i], value: ins.value[i] }));
+}
+
+async function runSync(reason) {
+  if (running) return { skipped: true };
+  running = true;
+  setStatus({ running: true, phase: 'Starting', day: null, startedAt: new Date().toISOString(), error: null });
+  console.log(`[gmroi] sync start (${reason})`);
+  try {
+    const today = torontoToday();
+    let state = await getState();
+    if (state.attrDay !== today) {
+      setStatus({ phase: 'Reading products' });
+      const n = await syncAttributes(today);
+      state = await getState();
+      await setSetting(STATE_KEY, { ...state, attrDay: today });
+      clearCache();
+      console.log(`[gmroi] attributes: ${n} variants`);
+    }
+    const yesterday = addDays(today, -1);
+    state = await getState();
+    let day = state.lastDay ? addDays(state.lastDay, 1) : OPENING_DAY;
+    if (day <= yesterday) {
+      const open = await loadOpenSegments();
+      while (day <= yesterday) {
+        setStatus({ phase: 'Reading sales and inventory', day });
+        await syncDay(day, open);
+        clearCache();
+        day = addDays(day, 1);
+      }
+    }
+    setStatus({ phase: null, day: null, finishedAt: new Date().toISOString() });
+    console.log('[gmroi] sync done');
+    return { ok: true };
+  } catch (e) {
+    console.error('[gmroi] sync failed:', e.message);
+    setStatus({ error: e.message, finishedAt: new Date().toISOString() });
+    return { error: e.message };
+  } finally {
+    running = false;
+    setStatus({ running: false });
+  }
+}
+
+async function getStatus() {
+  const state = await getState();
+  return {
+    ...status,
+    lastDay: state.lastDay || null,
+    attrDay: state.attrDay || null,
+    dataFrom: DATA_START,
+    dataTo: state.lastDay && state.lastDay >= DATA_START ? state.lastDay : null,
+    backfillFrom: OPENING_DAY,
+  };
+}
+
+// ── read: per-variant numbers of a period ────────────────────────────────────
+const cache = new Map(); // key → { at, data }
+const CACHE_MS = 15 * 60 * 1000;
+function clearCache() { cache.clear(); }
+
+async function salesAgg(from, to) {
+  const r = await pool.query(
+    `SELECT variant_id, SUM(net_sales_cents) AS ns, SUM(cogs_cents) AS cogs, SUM(gp_cents) AS gp, SUM(units) AS units
+       FROM gmroi_sales_daily WHERE day BETWEEN $1::date AND $2::date GROUP BY variant_id`,
+    [from, to]
+  );
+  return r.rows;
+}
+
+// Σ over the days of the period of the end-of-day value (cents × days).
+async function valueDays(from, to) {
+  const r = await pool.query(
+    `SELECT variant_id,
+            SUM(value_cents::numeric * ((LEAST(COALESCE(end_day, $2::date), $2::date) - GREATEST(start_day, $1::date)) + 1)) AS vd
+       FROM gmroi_inv_seg
+      WHERE start_day <= $2::date AND (end_day IS NULL OR end_day >= $1::date)
+      GROUP BY variant_id`,
+    [from, to]
+  );
+  return r.rows;
+}
+
+async function endingAt(day) {
+  const r = await pool.query(
+    `SELECT variant_id, units, value_cents FROM gmroi_inv_seg
+      WHERE start_day <= $1::date AND (end_day IS NULL OR end_day >= $1::date)`,
+    [day]
+  );
+  return r.rows;
+}
+
+// Grouping attributes as of `day`: the latest row on or before it, else the
+// first row there is (variants first seen after `day`).
+async function attrsAt(day) {
+  const r = await pool.query(
+    `SELECT DISTINCT ON (variant_id) variant_id, product_type, vendor, supplier, discontinued
+       FROM gmroi_attr_seg
+      ORDER BY variant_id, (start_day <= $1::date) DESC,
+               CASE WHEN start_day <= $1::date THEN start_day END DESC NULLS LAST, start_day ASC`,
+    [day]
+  );
+  const m = new Map();
+  for (const x of r.rows) m.set(String(x.variant_id), x);
+  return m;
+}
+
+// → { from, to, days, prevFrom, prevTo, prevDays, variants: Map id → v }
+//   v = { ns, cogs, gp, units, vd, endUnits, endVal, prevGp, prevVd, type, vendor, supplier, dc }  (cents)
+async function computePeriod(from, to) {
+  const key = `${from}|${to}`;
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_MS) return hit.data;
+
+  const days = daysBetween(from, to);
+  const prevTo = addDays(from, -1);
+  const prevFrom = addDays(from, -days);
+  const hasPrev = prevFrom >= DATA_START;
+
+  const [s, vd, end, attrs, ps, pvd] = await Promise.all([
+    salesAgg(from, to), valueDays(from, to), endingAt(to), attrsAt(to),
+    hasPrev ? salesAgg(prevFrom, prevTo) : Promise.resolve([]),
+    hasPrev ? valueDays(prevFrom, prevTo) : Promise.resolve([]),
+  ]);
+
+  const variants = new Map();
+  const get = (id) => {
+    const k = String(id);
+    let v = variants.get(k);
+    if (!v) {
+      v = { ns: 0, cogs: 0, gp: 0, units: 0, vd: 0, endUnits: 0, endVal: 0, prevGp: 0, prevVd: 0 };
+      variants.set(k, v);
+    }
+    return v;
+  };
+  for (const x of s) { const v = get(x.variant_id); v.ns = Number(x.ns); v.cogs = Number(x.cogs); v.gp = Number(x.gp); v.units = Number(x.units); }
+  for (const x of vd) get(x.variant_id).vd = Number(x.vd);
+  for (const x of end) { const v = get(x.variant_id); v.endUnits = Number(x.units); v.endVal = Number(x.value_cents); }
+  for (const x of ps) get(x.variant_id).prevGp = Number(x.gp);
+  for (const x of pvd) get(x.variant_id).prevVd = Number(x.vd);
+  for (const [id, v] of variants) {
+    const a = attrs.get(id);
+    v.type = a ? a.product_type : null;
+    v.vendor = a ? a.vendor : null;
+    v.supplier = a ? a.supplier : null;
+    v.dc = !!(a && a.discontinued);
+  }
+
+  const data = { from, to, days, prevFrom: hasPrev ? prevFrom : null, prevTo: hasPrev ? prevTo : null, prevDays: hasPrev ? days : null, variants };
+  cache.set(key, { at: Date.now(), data });
+  return data;
+}
+
+// ── grouping ─────────────────────────────────────────────────────────────────
+// Departments = user groups except the excluded one; the excluded group's
+// types are left out entirely; types in no group → "Unassigned".
+async function departmentContext() {
+  const groups = await loadGroups();
+  const settings = await getSettings(groups);
+  const excludedTypes = new Set();
+  const typeToDept = new Map();
+  const departments = [];
+  for (const g of groups) {
+    if (g.id === settings.excludedGroupId) {
+      (g.types || []).forEach(t => excludedTypes.add(lc(t)));
+    } else {
+      departments.push({ key: `g${g.id}`, id: g.id, name: g.name, types: g.types || [] });
+      (g.types || []).forEach(t => typeToDept.set(lc(t), `g${g.id}`));
+    }
+  }
+  return { groups, settings, departments, excludedTypes, typeToDept };
+}
+
+function emptyAgg() {
+  return { ns: 0, cogs: 0, gp: 0, units: 0, vd: 0, endUnits: 0, endVal: 0, dcEnd: 0, prevGp: 0, prevVd: 0, skuCount: 0 };
+}
+function addTo(a, v) {
+  a.ns += v.ns; a.cogs += v.cogs; a.gp += v.gp; a.units += v.units; a.vd += v.vd;
+  a.endUnits += v.endUnits; a.endVal += v.endVal; if (v.dc) a.dcEnd += v.endVal;
+  a.prevGp += v.prevGp; a.prevVd += v.prevVd; a.skuCount += 1;
+}
+
+const r2 = (x) => (x === null || x === undefined || !Number.isFinite(x) ? null : Math.round(x * 100) / 100);
+const r4 = (x) => (x === null || x === undefined || !Number.isFinite(x) ? null : Math.round(x * 10000) / 10000);
+
+// Money in dollars. GMROI annualised; gmroiRaw = for the period itself.
+function finalize(a, p, parent) {
+  const avgInv = a.vd / p.days / 100;
+  const gp = a.gp / 100;
+  const gmroiRaw = avgInv > 0 ? gp / avgInv : null;
+  const gmroi = gmroiRaw === null ? null : gmroiRaw * 365 / p.days;
+  let prevGmroi = null;
+  if (p.prevDays) {
+    const prevAvg = a.prevVd / p.prevDays / 100;
+    prevGmroi = prevAvg > 0 ? (a.prevGp / 100) / prevAvg * 365 / p.prevDays : null;
+  }
+  const out = {
+    netSales: r2(a.ns / 100),
+    grossProfit: r2(gp),
+    gmPct: a.ns ? r4(a.gp / a.ns) : null,
+    avgInv: r2(avgInv),
+    endInv: r2(a.endVal / 100),
+    endUnits: a.endUnits,
+    gmroi: r4(gmroi),
+    gmroiRaw: r4(gmroiRaw),
+    prevGmroi: r4(prevGmroi),
+    gmroiChange: gmroi !== null && prevGmroi !== null ? r4(gmroi - prevGmroi) : null,
+    units: a.units,
+    daysOfInv: a.cogs > 0 ? Math.round(a.endVal / (a.cogs / p.days)) : null,
+    dcShare: a.endVal > 0 ? r4(a.dcEnd / a.endVal) : null,
+    skuCount: a.skuCount,
+    invShare: null,
+    gpShare: null,
+  };
+  if (parent) {
+    out.invShare = parent.vd > 0 ? r4(a.vd / parent.vd) : null;
+    out.gpShare = parent.gp > 0 ? r4(a.gp / parent.gp) : null;
+  }
+  return out;
+}
+
+// filters: { vendors: [], dc: 'all'|'only'|'exclude', depts: [] (summary only; empty = all) }
+function passes(v, f) {
+  if (f.dc === 'only' && !v.dc) return false;
+  if (f.dc === 'exclude' && v.dc) return false;
+  if (f.vendors && f.vendors.length && !f.vendors.includes(v.vendor || '')) return false;
+  return true;
+}
+
+function deptKeyOf(v, ctx) {
+  const t = lc(v.type);
+  if (t && ctx.excludedTypes.has(t)) return null;
+  return (t && ctx.typeToDept.get(t)) || UNASSIGNED.key;
+}
+
+const supplierKey = (v) => v.supplier || UNKNOWN_SUPPLIER;
+
+async function summary(from, to, filters) {
+  const p = await computePeriod(from, to);
+  const ctx = await departmentContext();
+  const total = emptyAgg();
+  const depts = new Map(); // key → { agg, sup: Map }
+  for (const v of p.variants.values()) {
+    const dk = deptKeyOf(v, ctx);
+    if (!dk || !passes(v, filters)) continue;
+    if (filters.depts && filters.depts.length && !filters.depts.includes(dk)) continue;
+    if (!v.vd && !v.ns && !v.gp && !v.endVal && !v.units) continue;
+    addTo(total, v);
+    if (!depts.has(dk)) depts.set(dk, { agg: emptyAgg(), sup: new Map() });
+    const d = depts.get(dk);
+    addTo(d.agg, v);
+    const sk = supplierKey(v);
+    if (!d.sup.has(sk)) d.sup.set(sk, emptyAgg());
+    addTo(d.sup.get(sk), v);
+  }
+  const names = new Map(ctx.departments.map(d => [d.key, d]));
+  const departments = [];
+  for (const [key, d] of depts) {
+    const meta = names.get(key);
+    departments.push({
+      key,
+      groupId: meta ? meta.id : null,
+      name: meta ? meta.name : UNASSIGNED.name,
+      ...finalize(d.agg, p, total),
+      suppliers: [...d.sup.entries()].map(([name, a]) => ({
+        key: `${key}|${name}`, name, unknown: name === UNKNOWN_SUPPLIER, ...finalize(a, p, d.agg),
+      })),
+    });
+  }
+  return {
+    from: p.from, to: p.to, days: p.days, prevFrom: p.prevFrom, prevTo: p.prevTo,
+    total: finalize(total, p, null),
+    departments,
+  };
+}
+
+async function skus(from, to, deptKey, supplierName, filters, minAvgInv) {
+  const p = await computePeriod(from, to);
+  const ctx = await departmentContext();
+  const parent = emptyAgg();
+  const list = [];
+  for (const [id, v] of p.variants) {
+    if (deptKeyOf(v, ctx) !== deptKey || supplierKey(v) !== supplierName || !passes(v, filters)) continue;
+    if (!v.vd && !v.ns && !v.gp && !v.endVal && !v.units) continue;
+    addTo(parent, v);
+    list.push([id, v]);
+  }
+  const ids = list.map(([id]) => id);
+  const info = new Map();
+  if (ids.length) {
+    const r = await pool.query(
+      `SELECT variant_id, product_id, sku, barcode, custom_name, product_title, variant_title, product_status
+         FROM gmroi_variants WHERE variant_id = ANY($1::bigint[])`,
+      [ids]
+    );
+    for (const x of r.rows) info.set(String(x.variant_id), x);
+  }
+  const out = [];
+  for (const [id, v] of list) {
+    const one = emptyAgg();
+    addTo(one, v);
+    const f = finalize(one, p, parent);
+    if (minAvgInv && (f.avgInv || 0) < minAvgInv) continue;
+    const i = info.get(id) || {};
+    const title = i.variant_title && i.variant_title !== 'Default Title' ? `${i.product_title || ''} - ${i.variant_title}` : i.product_title;
+    out.push({
+      key: `v${id}`, variantId: id, productId: i.product_id ? String(i.product_id) : null,
+      name: i.custom_name || title || `Variant ${id}`,
+      barcode: i.barcode || null, sku: i.sku || null, vendor: v.vendor, type: v.type,
+      discontinued: v.dc, status: i.product_status || null,
+      ...f,
+    });
+  }
+  return { from: p.from, to: p.to, days: p.days, rows: out };
+}
+
+async function vendors() {
+  const r = await pool.query(
+    `SELECT DISTINCT vendor FROM (
+       SELECT DISTINCT ON (variant_id) vendor FROM gmroi_attr_seg ORDER BY variant_id, start_day DESC
+     ) x WHERE vendor IS NOT NULL ORDER BY vendor`
+  );
+  return r.rows.map(x => x.vendor);
+}
+
+module.exports = {
+  DATA_START, OPENING_DAY, UNKNOWN_SUPPLIER,
+  torontoToday, addDays, daysBetween, isIsoDate,
+  runSync, getStatus, getSettings, saveSettings, loadGroups, departmentContext,
+  computePeriod, summary, skus, vendors, clearCache,
+  // for tests
+  _finalize: finalize, _emptyAgg: emptyAgg, _addTo: addTo,
+};

@@ -14,6 +14,7 @@ const { startOnlineTaskHistoryScheduler } = require('./jobs/onlineTaskHistory');
 const { startPriceChangeScheduler } = require('./jobs/priceChangeScheduler'); // Price Change schedule / reverse, 2026-10-08
 const { startCashPaymentsScheduler } = require('./jobs/cashPaymentsScheduler'); // Operation › Cash Payments, 2026-11-19
 const { startWigTryonSalesScheduler } = require('./jobs/wigTryonSalesScheduler'); // Online › Wig Try-on › Sale report, 2026-11-23
+const { startGmroiScheduler } = require('./jobs/gmroiScheduler'); // Purchasing › GMROI, 2026-12-07
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -62,6 +63,7 @@ app.use('/api/cash-payments', require('./routes/cashPayments')); // Operation �
 app.use('/api/po-suppliers', require('./routes/poSuppliers'));
 app.use('/api/po-invoices', require('./routes/poInvoices'));
 app.use('/api/po-settings', require('./routes/poSettings'));
+app.use('/api/gmroi', require('./routes/gmroi')); // Purchasing › GMROI, 2026-12-07 — claude/GMROI_SPEC.md
 app.use('/api/transfers', require('./routes/transfers'));
 app.use('/api/warehouse', require('./routes/warehouse')); // Warehouse Scheduler + Receive Shipments, 2026-10-21
 app.use('/api/store-supply', require('./routes/storeSupply')); // Warehouse › Store Supply + Store request page, 2026-11-09
@@ -132,6 +134,7 @@ const startServer = async () => {
     startPriceChangeScheduler();
     startCashPaymentsScheduler();
     startWigTryonSalesScheduler();
+    startGmroiScheduler();
     app.listen(PORT, () => {
       console.log(`Server running on port ${PORT}`);
       console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);

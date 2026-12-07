@@ -1950,6 +1950,9 @@ const initDatabase = async () => {
     // Operation › Cash Payments tables (2026-11-19, Hera) — see database/cashPaymentsSchema.js.
     await require('./cashPaymentsSchema').ensureCashPaymentsTables(client);
 
+    // Purchasing › GMROI tables (2026-12-07, Hera) — see database/gmroiSchema.js.
+    await require('./gmroiSchema').ensureGmroiTables(client);
+
     // ── Wig Try-on › Sale report (2026-11-23, Hera): orders (all channels) of customers
     // who tried a wig, synced from Shopify by jobs/wigTryonSalesScheduler.js. Only the
     // try-on customers' orders are stored; used to see if a try-on led to a purchase.

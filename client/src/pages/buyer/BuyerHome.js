@@ -121,6 +121,11 @@ function BuyerHome() {
               </span>
             </Button>
 
+            {/* GMROI (2026-12-07, Hera — claude/GMROI_SPEC.md) */}
+            <Button size="large" fullWidth onClick={() => navigate('/buyer/gmroi')}>
+              GMROI
+            </Button>
+
             {/* Demo Wig (2026-09-17, Hera: rename "Wig DEMO" to "Wig - Demo"
                 and move it to just before Settings; 2026-10-09: renamed to "Demo Wig") */}
             {/* 2026-10-15 (Hera): treated as Type WIG for user groups — hidden

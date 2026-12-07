@@ -1,0 +1,73 @@
+// Purchasing › GMROI tables (2026-12-07, Hera — claude/GMROI_SPEC.md).
+//
+//   gmroi_sales_daily  one row per variant per day that had sales (Shopify
+//                      ShopifyQL `sales`: net sales, cost of goods sold, gross
+//                      profit, net items sold). Amounts in cents.
+//   gmroi_inv_seg      the variant's end-of-day inventory (units + value at
+//                      cost, ShopifyQL `inventory`) stored as SEGMENTS: a row
+//                      covers start_day..end_day while the numbers stay the
+//                      same (end_day NULL = still the same up to the last
+//                      synced day). A variant with no row on a day has 0.
+//                      This keeps the table ~10× smaller than one row per
+//                      variant per day.
+//   gmroi_attr_seg     the variant's grouping attributes (type, vendor, main
+//                      supplier, discontinued) — a new row only when one of
+//                      them changes. Periods use the attributes as of their
+//                      last day (the first snapshot for days before it).
+//   gmroi_variants     current display data per variant (name, barcode, …).
+//                      Rows are never deleted, so a variant deleted in
+//                      Shopify keeps its name for old periods.
+//   app_settings 'gmroi_settings'    { excludedGroupId, thresholds: { [groupId]: { low, high } } }
+//   app_settings 'gmroi_sync_state'  { lastDay, attrDay }
+
+async function ensureGmroiTables(client) {
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS gmroi_sales_daily (
+      day              DATE   NOT NULL,
+      variant_id       BIGINT NOT NULL,
+      net_sales_cents  BIGINT NOT NULL DEFAULT 0,
+      cogs_cents       BIGINT NOT NULL DEFAULT 0,
+      gp_cents         BIGINT NOT NULL DEFAULT 0,
+      units            INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (day, variant_id)
+    )
+  `);
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS gmroi_inv_seg (
+      variant_id   BIGINT  NOT NULL,
+      start_day    DATE    NOT NULL,
+      end_day      DATE,
+      units        INTEGER NOT NULL DEFAULT 0,
+      value_cents  BIGINT  NOT NULL DEFAULT 0,
+      PRIMARY KEY (variant_id, start_day)
+    )
+  `);
+  await client.query(`CREATE INDEX IF NOT EXISTS gmroi_inv_seg_open_idx ON gmroi_inv_seg (variant_id) WHERE end_day IS NULL`);
+  await client.query(`CREATE INDEX IF NOT EXISTS gmroi_inv_seg_range_idx ON gmroi_inv_seg (start_day, end_day)`);
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS gmroi_attr_seg (
+      variant_id    BIGINT NOT NULL,
+      start_day     DATE   NOT NULL,
+      product_type  TEXT,
+      vendor        TEXT,
+      supplier      TEXT,
+      discontinued  BOOLEAN NOT NULL DEFAULT FALSE,
+      PRIMARY KEY (variant_id, start_day)
+    )
+  `);
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS gmroi_variants (
+      variant_id     BIGINT PRIMARY KEY,
+      product_id     BIGINT,
+      sku            TEXT,
+      barcode        TEXT,
+      custom_name    TEXT,
+      product_title  TEXT,
+      variant_title  TEXT,
+      product_status TEXT,
+      updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+}
+
+module.exports = { ensureGmroiTables };
