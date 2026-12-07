@@ -4,9 +4,10 @@
 //   2. Colours per department: GMROI below "Red below" is red, from
 //      "Green from" up is green (annualised GMROI). Empty = no colour.
 //   3. Data update: status of the nightly sync + "Update now".
-//   4. Supplier rule (2026-12-07, Hera): read-only description of how an SKU
-//      with several supplier metafields is put under one supplier, and the
-//      list of SKUs no rule fits (counted under their first supplier).
+//   4. Supplier rule (2026-12-07, Hera; by product type since rev. 2):
+//      read-only description of how an SKU with several supplier metafields
+//      is put under one supplier, and the list of SKUs no rule fits (counted
+//      under their first supplier). The rule itself is in services/gmroi.js.
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   Page, Layout, Card, BlockStack, InlineStack, Text, Select, TextField, Banner, Button,
@@ -154,19 +155,23 @@ function BuyerGMROISettings() {
                 </Text>
                 <ul style={{ margin: 0, paddingLeft: 20, fontSize: 13, lineHeight: '20px' }}>
                   <li>Only one supplier filled (or the same supplier in several fields) → that supplier.</li>
-                  <li>Two different suppliers:
+                  <li>No supplier at all → “Unknown supplier”.</li>
+                  <li>Two or three <b>different</b> suppliers → by product type:
                     <ul style={{ margin: 0, paddingLeft: 20 }}>
-                      <li><b>PK INTERNATIONAL</b> + <b>EBD GROUP INC</b> → the supplier in <b>Supplier B</b></li>
-                      <li><b>PK INTERNATIONAL</b> + <b>ASUNG TRADING INC</b> → the supplier in <b>Supplier B</b></li>
-                      <li><b>EBD GROUP INC</b> + <b>ASUNG TRADING INC</b> → the supplier in <b>Supplier C</b></li>
+                      <li>
+                        <b>HAIR &amp; SKIN CARE</b> (2 or 3 suppliers): if <b>EBD GROUP INC</b> and <b>ASUNG TRADING INC</b> are
+                        both among them → the supplier in <b>Supplier C</b>; otherwise → the supplier in <b>Supplier B</b>.
+                      </li>
+                      <li><b>MAKEUP</b> (2 or 3 suppliers) → the supplier in <b>Supplier A</b>.</li>
+                      <li><b>TOOLS &amp; ACCESSORIES</b> (exactly 2 suppliers) → the supplier in <b>Supplier B</b>.</li>
                     </ul>
                   </li>
                   <li>
-                    Anything else — two suppliers no rule covers, three different suppliers, or the field the rule
-                    picks is empty — is a <b>conflict</b>: the SKU is counted under its first filled field (normally
-                    Supplier A) and listed below. Fix the metafields in Shopify; the next update applies them.
+                    Anything else is a <b>conflict</b>: several suppliers on another type, Tools &amp; Accessories with 3
+                    suppliers, or the field the rule picks is empty. The SKU is counted under its first filled field
+                    (normally Supplier A) and listed below. Fix the metafields in Shopify; the next update (or
+                    “Update now”) applies them.
                   </li>
-                  <li>No supplier at all → “Unknown supplier”.</li>
                 </ul>
                 <Text tone="subdued" as="p" variant="bodySm">Supplier names are compared without upper / lower case. Hide group types are not listed.</Text>
                 {!conflicts ? <Text tone="subdued">Loading...</Text>

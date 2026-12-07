@@ -164,43 +164,51 @@ const status = { running: false, phase: null, day: null, startedAt: null, finish
 function setStatus(p) { Object.assign(status, p); }
 
 // ── 1. variant attributes ────────────────────────────────────────────────────
-// Supplier rule (2026-12-07, Hera). Supplier A / B / C = the variant
-// metafields custom.supplier_a_name / _b_name / _c_name.
-//   • one supplier (or the same name in several fields) → that supplier;
-//   • exactly two different suppliers:
-//       PK INTERNATIONAL + EBD GROUP INC      → the value of Supplier B
-//       PK INTERNATIONAL + ASUNG TRADING INC  → the value of Supplier B
-//       EBD GROUP INC    + ASUNG TRADING INC  → the value of Supplier C
-//   • anything else with 2+ different suppliers (no rule fits, three
-//     different suppliers, or the field the rule picks is empty) → counted
-//     under the first filled field (normally A) and listed in Settings as a
-//     conflict.
-// Names compare without case / surrounding spaces. Replaces the earlier
-// "1st supplier group of PO Settings" choice of the main supplier.
+// Supplier rule (2026-12-07 rev. 2, Hera — replaces the first, type-less
+// PK / EBD / ASUNG pair rules). Supplier A / B / C = the variant metafields
+// custom.supplier_a_name / _b_name / _c_name. "Several suppliers" = 2 or 3
+// DIFFERENT names filled (names compare without case / surrounding spaces;
+// the same name in two fields counts once).
+//   • 0 suppliers → Unknown supplier; 1 supplier → that supplier.
+//   • several suppliers, by product type:
+//       HAIR & SKIN CARE (2 or 3 suppliers):
+//         EBD GROUP INC and ASUNG TRADING INC both among them → Supplier C,
+//         otherwise → Supplier B
+//       MAKEUP (2 or 3 suppliers)               → Supplier A
+//       TOOLS & ACCESSORIES (exactly 2 filled)  → Supplier B
+//   • anything else — another type, TOOLS & ACCESSORIES with 3 filled, or
+//     the field the rule picks is empty — is a CONFLICT: counted under the
+//     first filled field (normally A) and listed in Settings.
 const SUPPLIER_FIELDS = ['a', 'b', 'c'];
 const SUPPLIER_RULES = [
-  { id: 'A', pair: ['PK INTERNATIONAL', 'EBD GROUP INC'], pick: 'b' },
-  { id: 'B', pair: ['PK INTERNATIONAL', 'ASUNG TRADING INC'], pick: 'b' },
-  { id: 'C', pair: ['EBD GROUP INC', 'ASUNG TRADING INC'], pick: 'c' },
+  { type: 'HAIR & SKIN CARE', when: '2 or 3 suppliers, EBD GROUP INC and ASUNG TRADING INC among them', pick: 'c' },
+  { type: 'HAIR & SKIN CARE', when: '2 or 3 suppliers, otherwise', pick: 'b' },
+  { type: 'MAKEUP', when: '2 or 3 suppliers', pick: 'a' },
+  { type: 'TOOLS & ACCESSORIES', when: 'exactly 2 suppliers', pick: 'b' },
 ];
 const upper = (s) => String(s == null ? '' : s).trim().toUpperCase();
 
-function resolveSupplier(vals) {
+function resolveSupplier(vals, productType) {
   const filled = SUPPLIER_FIELDS.filter(k => vals[k]);
   if (!filled.length) return { supplier: null, conflict: null };
   const first = vals[filled[0]];
   const distinct = [...new Set(filled.map(k => upper(vals[k])))];
   if (distinct.length === 1) return { supplier: first, conflict: null };
-  if (distinct.length === 2) {
-    const rule = SUPPLIER_RULES.find(r => r.pair.every(n => distinct.includes(n)));
-    if (rule) {
-      const picked = vals[rule.pick];
-      if (picked) return { supplier: picked, conflict: null };
-      return { supplier: first, conflict: `Rule ${rule.id} picks Supplier ${rule.pick.toUpperCase()}, which is empty` };
-    }
-    return { supplier: first, conflict: 'No rule for these two suppliers' };
+
+  const type = upper(productType);
+  let pick = null;
+  if (type === 'HAIR & SKIN CARE') {
+    pick = distinct.includes('EBD GROUP INC') && distinct.includes('ASUNG TRADING INC') ? 'c' : 'b';
+  } else if (type === 'MAKEUP') {
+    pick = 'a';
+  } else if (type === 'TOOLS & ACCESSORIES') {
+    if (filled.length !== 2) return { supplier: first, conflict: 'Tools & Accessories with 3 suppliers (the rule needs exactly 2)' };
+    pick = 'b';
+  } else {
+    return { supplier: first, conflict: `No supplier rule for type ${productType || '(no type)'}` };
   }
-  return { supplier: first, conflict: 'Three different suppliers' };
+  if (vals[pick]) return { supplier: vals[pick], conflict: null };
+  return { supplier: first, conflict: `The rule picks Supplier ${pick.toUpperCase()}, which is empty` };
 }
 
 async function syncAttributes(day) {
@@ -244,8 +252,8 @@ async function syncAttributes(day) {
         b: String((v.supB && v.supB.value) || '').trim() || null,
         c: String((v.supC && v.supC.value) || '').trim() || null,
       };
-      const { supplier, conflict } = resolveSupplier(raw);
       const type = String(p.productType || '').trim() || null;
+      const { supplier, conflict } = resolveSupplier(raw, type);
       const vendor = String(p.vendor || '').trim() || null;
       const dc = lc(v.dc && v.dc.value) === 'true';
       vRows.id.push(id); vRows.pid.push(numericId(p.id)); vRows.sku.push(v.sku || null); vRows.barcode.push(v.barcode || null);
@@ -391,8 +399,9 @@ async function syncDay(day, open) {
 }
 
 // Bump when the way attributes are read changes, so the next run re-reads
-// the products the same day (2 = supplier rule, 2026-12-07).
-const ATTR_VERSION = 2;
+// the products the same day (2 = supplier rule, 3 = supplier rule by type,
+// 2026-12-07).
+const ATTR_VERSION = 3;
 
 async function runSync(reason, opts = {}) {
   if (running) return { skipped: true };

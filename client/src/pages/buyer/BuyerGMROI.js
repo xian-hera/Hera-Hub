@@ -14,6 +14,9 @@
 //   ticked = ALL) · Discontinued (ALL / REG / DC) · SKU min. avg. inventory
 //   · Find SKU. Every column header and the min. inventory field explain
 //   themselves on hover. The table is at most 1700 px wide, centred.
+// Icons (2026-12-07, Hera): chevron ⌄ / ⌃ to open / close a row, ↓ / ↑ for
+// the sorted column (descending / ascending), ↑ / ↓ in "vs prev." (green /
+// red as before).
 // Row highlight (2026-12-07, Hera): clicking a row (any level, also in Find
 // SKU) highlights it so the eye keeps the line across the many columns;
 // clicking it again — or another row — moves / clears the highlight.
@@ -68,13 +71,13 @@ const fmtRatio = (v) => (v === null || v === undefined ? '—' : v.toFixed(2));
 const fmtChange = (v) => {
   if (v === null || v === undefined) return '—';
   if (Math.abs(v) < 0.005) return '0.00';
-  return `${v > 0 ? '▲' : '▼'} ${Math.abs(v).toFixed(2)}`;
+  return `${v > 0 ? '↑' : '↓'} ${Math.abs(v).toFixed(2)}`; // arrows, not triangles (Hera 2026-12-07)
 };
 
 // Header hover texts (2026-12-07, Hera: every column explains itself).
 const COLUMNS = [
   { key: 'name', label: 'Name', align: 'left',
-    tip: 'Type → Supplier → SKU. Supplier = the SKU’s supplier after the supplier rule (Settings › Supplier rule). Click ▸ to open a row.' },
+    tip: 'Type → Supplier → SKU. Supplier = the SKU’s supplier after the supplier rule (Settings › Supplier rule). Click the small arrow before a name to open the row (arrow down) or close it (arrow up).' },
   { key: 'netSales', label: 'Net sales', fmt: fmtMoney,
     tip: 'Sales in the period after discounts and returns, without taxes and shipping (Shopify “Net sales”).' },
   { key: 'grossProfit', label: 'Gross profit', fmt: fmtMoney,
@@ -138,7 +141,18 @@ const countDisplay = (emptyLabel) => (selected, allValues) => {
 const th = { padding: '8px 10px', fontSize: 12, fontWeight: 600, color: SUBDUED, borderBottom: '1px solid #e1e3e5', whiteSpace: 'nowrap', cursor: 'pointer', userSelect: 'none', background: '#f7f7f7' };
 const td = { padding: '7px 10px', fontSize: 13, borderBottom: '1px solid #f1f1f1', whiteSpace: 'nowrap' };
 const BOX = { background: 'white', borderRadius: 12, boxShadow: '0 1px 0 rgba(0,0,0,0.07), 0 0 0 1px rgba(0,0,0,0.08)', overflowX: 'auto' };
-const toggleBtn = { border: 'none', background: 'none', cursor: 'pointer', padding: 0, width: 18, fontSize: 12, color: SUBDUED };
+const toggleBtn = { border: 'none', background: 'none', cursor: 'pointer', padding: 0, width: 18, height: 18, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: SUBDUED };
+
+// Open / close chevron (2026-12-07, Hera): points down = can open,
+// up = can close.
+function Chevron({ open }) {
+  return (
+    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" style={{ display: 'block' }}>
+      <path d={open ? 'M2.5 7.5 L6 4 L9.5 7.5' : 'M2.5 4.5 L6 8 L9.5 4.5'}
+        fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
 const smallBtnStyle = { fontSize: 13, padding: '5px 12px', borderRadius: 8, minHeight: 32, border: '1px solid #c9cccf', background: 'white', cursor: 'pointer' };
 const dcBadge = { marginLeft: 6, fontSize: 11, padding: '1px 6px', borderRadius: 8, background: '#fde8e8', color: RED };
 const conflictBadge = { marginLeft: 6, fontSize: 11, padding: '1px 6px', borderRadius: 8, background: '#fff1c2', color: '#8a6100' };
@@ -154,7 +168,7 @@ function HeaderRow({ sort, onSort }) {
           <Tooltip content={c.tip} dismissOnMouseOut preferredPosition="above" width="wide">
             <span style={hintLabel}>{c.label}</span>
           </Tooltip>
-          {sort.key === c.key ? (sort.dir === 'asc' ? ' ▲' : ' ▼') : ''}
+          {sort.key === c.key ? (sort.dir === 'asc' ? ' ↑' : ' ↓') : ''}
         </th>
       ))}
     </tr>
@@ -375,7 +389,7 @@ function BuyerGMROI() {
           <span style={{ display: 'inline-flex', alignItems: 'flex-start', gap: 4 }}>
             {opts.toggle ? (
               <button type="button" style={toggleBtn} onClick={opts.toggle} aria-label={opts.open ? 'Collapse' : 'Expand'}>
-                {opts.open ? '▾' : '▸'}
+                <Chevron open={opts.open} />
               </button>
             ) : <span style={{ width: 18, display: 'inline-block' }} />}
             <span>
