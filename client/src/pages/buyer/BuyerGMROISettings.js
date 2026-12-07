@@ -4,6 +4,9 @@
 //   2. Colours per department: GMROI below "Red below" is red, from
 //      "Green from" up is green (annualised GMROI). Empty = no colour.
 //   3. Data update: status of the nightly sync + "Update now".
+//   4. Supplier rule (2026-12-07, Hera): read-only description of how an SKU
+//      with several supplier metafields is put under one supplier, and the
+//      list of SKUs no rule fits (counted under their first supplier).
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   Page, Layout, Card, BlockStack, InlineStack, Text, Select, TextField, Banner, Button,
@@ -18,6 +21,7 @@ function BuyerGMROISettings() {
   const [status, setStatus] = useState(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState(null); // { tone, text }
+  const [conflicts, setConflicts] = useState(null); // { rows } | { error }
 
   const load = useCallback(async () => {
     try {
@@ -40,6 +44,13 @@ function BuyerGMROISettings() {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    fetch('/api/gmroi/supplier-conflicts')
+      .then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.error || 'Could not load.'); return d; })
+      .then(d => setConflicts({ rows: d.rows }))
+      .catch(e => setConflicts({ error: e.message }));
+  }, []);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -113,7 +124,7 @@ function BuyerGMROISettings() {
                 <Card>
                   <BlockStack gap="300">
                     <Text variant="headingMd" as="h2">GMROI colours</Text>
-                    <Text tone="subdued" as="p">Per department, for the annualised GMROI. Leave empty for no colour.</Text>
+                    <Text tone="subdued" as="p">Per department (user group), for the annualised GMROI. Applies to the types of that group. Leave empty for no colour.</Text>
                     {departments.map(g => (
                       <InlineStack key={g.id} gap="300" blockAlign="center">
                         <div style={{ width: 120 }}><Text as="span" fontWeight="semibold">{g.name}</Text></div>
@@ -133,6 +144,61 @@ function BuyerGMROISettings() {
                 </InlineStack>
               </>
             )}
+
+            <Card>
+              <BlockStack gap="300">
+                <Text variant="headingMd" as="h2">Supplier rule</Text>
+                <Text as="p">
+                  Every SKU is counted under one supplier. It comes from the metafields Supplier A, B and C
+                  (custom.supplier_a_name / _b_name / _c_name):
+                </Text>
+                <ul style={{ margin: 0, paddingLeft: 20, fontSize: 13, lineHeight: '20px' }}>
+                  <li>Only one supplier filled (or the same supplier in several fields) → that supplier.</li>
+                  <li>Two different suppliers:
+                    <ul style={{ margin: 0, paddingLeft: 20 }}>
+                      <li><b>PK INTERNATIONAL</b> + <b>EBD GROUP INC</b> → the supplier in <b>Supplier B</b></li>
+                      <li><b>PK INTERNATIONAL</b> + <b>ASUNG TRADING INC</b> → the supplier in <b>Supplier B</b></li>
+                      <li><b>EBD GROUP INC</b> + <b>ASUNG TRADING INC</b> → the supplier in <b>Supplier C</b></li>
+                    </ul>
+                  </li>
+                  <li>
+                    Anything else — two suppliers no rule covers, three different suppliers, or the field the rule
+                    picks is empty — is a <b>conflict</b>: the SKU is counted under its first filled field (normally
+                    Supplier A) and listed below. Fix the metafields in Shopify; the next update applies them.
+                  </li>
+                  <li>No supplier at all → “Unknown supplier”.</li>
+                </ul>
+                <Text tone="subdued" as="p" variant="bodySm">Supplier names are compared without upper / lower case. Hide group types are not listed.</Text>
+                {!conflicts ? <Text tone="subdued">Loading...</Text>
+                  : conflicts.error ? <Text tone="critical" as="p">{conflicts.error}</Text>
+                  : !conflicts.rows.length ? <Text as="p" fontWeight="semibold">No conflicts.</Text>
+                  : (
+                    <BlockStack gap="200">
+                      <Text as="p" fontWeight="semibold">{conflicts.rows.length} SKU{conflicts.rows.length === 1 ? '' : 's'} with a conflict</Text>
+                      <div style={{ overflowX: 'auto', maxHeight: 420, overflowY: 'auto', border: '1px solid #e1e3e5', borderRadius: 8 }}>
+                        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                          <thead>
+                            <tr>
+                              {['SKU', 'Name', 'Type', 'Supplier A', 'Supplier B', 'Supplier C', 'Why', 'Counted under'].map(h => (
+                                <th key={h} style={{ textAlign: 'left', padding: '6px 8px', background: '#f7f7f7', color: '#616161', fontWeight: 600, borderBottom: '1px solid #e1e3e5', whiteSpace: 'nowrap', position: 'sticky', top: 0 }}>{h}</th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {conflicts.rows.map(r => (
+                              <tr key={r.variantId}>
+                                {[r.barcode || r.sku || '—', r.name, r.type || '—', r.a || '—', r.b || '—', r.c || '—', r.reason, r.countedUnder].map((v, i) => (
+                                  <td key={i} style={{ padding: '6px 8px', borderBottom: '1px solid #f1f1f1', verticalAlign: 'top' }}>{v}{i === 1 && r.discontinued ? ' (DC)' : ''}</td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </BlockStack>
+                  )}
+              </BlockStack>
+            </Card>
 
             <Card>
               <BlockStack gap="300">

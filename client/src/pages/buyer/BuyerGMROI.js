@@ -1,23 +1,24 @@
 // Purchasing › GMROI (2026-12-07, Hera — claude/GMROI_SPEC.md).
 //
-// One table, three levels: Department (= user group) → Supplier (main
-// supplier metafield) → SKU (loaded when a supplier is opened). Company-wide
-// numbers only. GMROI = gross profit ÷ average inventory at cost, annualised.
-// Sorting a column sorts every level's rows among themselves; the Total row
-// stays on top. Server: routes/gmroi.js, services/gmroi.js.
+// One table, three levels: Type (product type) → Supplier (resolved main
+// supplier, see the supplier rule in services/gmroi.js) → SKU (loaded when a
+// supplier is opened). Company-wide numbers only. GMROI = gross profit ÷
+// average inventory at cost, annualised. Sorting a column sorts every level's
+// rows among themselves; the Total row stays on top.
+// Server: routes/gmroi.js, services/gmroi.js.
 //
-// Filters (2026-12-07 rev. 2, Hera):
-//   Period · Department (starts on the user's own group; ALL / no group →
-//   every department) · Type (only the types of the chosen departments) ·
-//   Supplier (Supplier management's suppliers carrying one of the chosen
-//   types, + "Unknown supplier"; none ticked = ALL) · Discontinued
-//   (Include / Exclude / Only DC) · SKU min. avg. inventory · Find SKU.
-//   The Vendor filter was removed. Every column header and the min.
-//   inventory field explain themselves on hover. The table is at most
-//   1700 px wide, centred.
+// Filters (2026-12-07 rev. 3, Hera):
+//   Period · Type (every type ticked by default for every user — no
+//   Department filter / level any more) · Supplier (Supplier management's
+//   suppliers carrying one of the ticked types, + "Unknown supplier"; none
+//   ticked = ALL) · Discontinued (ALL / REG / DC) · SKU min. avg. inventory
+//   · Find SKU. Every column header and the min. inventory field explain
+//   themselves on hover. The table is at most 1700 px wide, centred.
 // Row highlight (2026-12-07, Hera): clicking a row (any level, also in Find
 // SKU) highlights it so the eye keeps the line across the many columns;
 // clicking it again — or another row — moves / clears the highlight.
+// Supplier conflicts: SKUs with 2+ suppliers that no rule fits get a banner
+// here (count) and are listed in Settings.
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Page, Layout, Card, BlockStack, InlineStack, Text, Select, TextField, Banner, Button, Tooltip,
@@ -25,13 +26,11 @@ import {
 import { useNavigate } from 'react-router-dom';
 import MultiSelectDropdown from '../../components/MultiSelectDropdown';
 import FullBleed from '../../components/FullBleed';
-import { getGroupChoice } from '../../userGroup';
 
 const SUBDUED = '#616161';
 const RED = '#d72c0d';
 const GREEN = '#008060';
 const SKU_PAGE = 100;
-const UNASSIGNED_KEY = 'unassigned';
 const TABLE_MAX_WIDTH = 1700;
 const lc = (s) => String(s == null ? '' : s).trim().toLowerCase();
 
@@ -75,7 +74,7 @@ const fmtChange = (v) => {
 // Header hover texts (2026-12-07, Hera: every column explains itself).
 const COLUMNS = [
   { key: 'name', label: 'Name', align: 'left',
-    tip: 'Department (user group) → Supplier (the SKU’s main supplier, Supplier A) → SKU. Click ▸ to open a row.' },
+    tip: 'Type → Supplier → SKU. Supplier = the SKU’s supplier after the supplier rule (Settings › Supplier rule). Click ▸ to open a row.' },
   { key: 'netSales', label: 'Net sales', fmt: fmtMoney,
     tip: 'Sales in the period after discounts and returns, without taxes and shipping (Shopify “Net sales”).' },
   { key: 'grossProfit', label: 'Gross profit', fmt: fmtMoney,
@@ -91,9 +90,9 @@ const COLUMNS = [
   { key: 'gmroiChange', label: 'vs prev.', fmt: fmtChange,
     tip: 'GMROI minus the GMROI of the period of the same length just before (dates under the filters). “—” when that period starts before 2026-03-01.' },
   { key: 'invShare', label: 'Inv. share', fmt: fmtPct,
-    tip: 'This row’s Avg. inventory ÷ the Avg. inventory of the row it belongs to (department of the total, supplier of its department, SKU of its supplier).' },
+    tip: 'This row’s Avg. inventory ÷ the Avg. inventory of the row it belongs to (type of the total, supplier of its type, SKU of its supplier).' },
   { key: 'gpShare', label: 'GP share', fmt: fmtPct,
-    tip: 'This row’s Gross profit ÷ the Gross profit of the row it belongs to (department of the total, supplier of its department, SKU of its supplier).' },
+    tip: 'This row’s Gross profit ÷ the Gross profit of the row it belongs to (type of the total, supplier of its type, SKU of its supplier).' },
   { key: 'units', label: 'Units sold', fmt: fmtInt,
     tip: 'Units sold in the period minus units returned (Shopify “Net items sold”).' },
   { key: 'daysOfInv', label: 'Days of inv.', fmt: fmtInt,
@@ -103,7 +102,7 @@ const COLUMNS = [
 ];
 
 const MIN_INV_TIP = 'Hides SKUs whose Avg. inventory (at cost) in the period is below this amount. '
-  + 'Only the SKU rows are hidden — department and supplier rows still count every SKU. '
+  + 'Only the SKU rows are hidden — type and supplier rows still count every SKU. '
   + 'Use it to skip small SKUs whose GMROI jumps around. Empty = show every SKU.';
 
 function sortRows(rows, sort) {
@@ -129,7 +128,7 @@ function gmroiColor(v, th) {
 }
 
 // Multi-select button text that never changes the box width (2026-12-07,
-// Hera: the Department box grew and wrapped the row as more were ticked).
+// Hera: the filter boxes grew and wrapped the row as more were ticked).
 const countDisplay = (emptyLabel) => (selected, allValues) => {
   if (!selected.length) return emptyLabel;
   if (selected.length === allValues.length) return 'ALL';
@@ -142,6 +141,7 @@ const BOX = { background: 'white', borderRadius: 12, boxShadow: '0 1px 0 rgba(0,
 const toggleBtn = { border: 'none', background: 'none', cursor: 'pointer', padding: 0, width: 18, fontSize: 12, color: SUBDUED };
 const smallBtnStyle = { fontSize: 13, padding: '5px 12px', borderRadius: 8, minHeight: 32, border: '1px solid #c9cccf', background: 'white', cursor: 'pointer' };
 const dcBadge = { marginLeft: 6, fontSize: 11, padding: '1px 6px', borderRadius: 8, background: '#fde8e8', color: RED };
+const conflictBadge = { marginLeft: 6, fontSize: 11, padding: '1px 6px', borderRadius: 8, background: '#fff1c2', color: '#8a6100' };
 const hintLabel = { borderBottom: '1px dotted #8a8a8a', cursor: 'help' };
 const HIGHLIGHT = '#dbeafe'; // clicked row
 
@@ -169,8 +169,7 @@ function BuyerGMROI() {
   const [range, setRange] = useState(null); // { from, to }
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
-  const [depts, setDepts] = useState(null);   // selected department keys
-  const [types, setTypes] = useState(null);   // selected types (null = all of the departments)
+  const [types, setTypes] = useState(null);   // ticked type keys (null = every type)
   const [suppliers, setSuppliers] = useState([]); // selected supplier names ([] = ALL)
   const [dc, setDc] = useState('all');
   const [minInvText, setMinInvText] = useState('');
@@ -213,40 +212,12 @@ function BuyerGMROI() {
 
   const dataFrom = meta && meta.status ? meta.status.dataFrom : null;
   const dataTo = meta && meta.status ? meta.status.dataTo : null;
-  const noType = (meta && meta.noType) || '__none__';
 
-  // ── Department ─────────────────────────────────────────────────────────────
-  const deptOptions = useMemo(() => {
-    if (!meta) return [];
-    return [...meta.departments.map(d => ({ value: d.key, label: d.name })), { value: UNASSIGNED_KEY, label: 'Unassigned' }];
-  }, [meta]);
-
-  useEffect(() => {
-    if (!meta || depts !== null) return;
-    const choice = getGroupChoice();
-    const mine = typeof choice === 'number' ? meta.departments.find(d => d.id === choice) : null;
-    setDepts(mine ? [mine.key] : deptOptions.map(o => o.value));
-  }, [meta, depts, deptOptions]);
-
-  // ── Type (only the chosen departments' types) ─────────────────────────────
-  const typeOptions = useMemo(() => {
-    if (!meta || !depts) return [];
-    const out = [];
-    const seen = new Set();
-    const add = (t) => {
-      const k = t === noType ? noType : lc(t);
-      if (!k || seen.has(k)) return;
-      seen.add(k);
-      out.push({ value: t, label: t === noType ? '(No type)' : t });
-    };
-    for (const d of meta.departments) if (depts.includes(d.key)) (d.types || []).forEach(add);
-    if (depts.includes(UNASSIGNED_KEY)) (meta.unassignedTypes || []).forEach(add);
-    return out;
-  }, [meta, depts, noType]);
-  const typeOptionsKey = typeOptions.map(o => o.value).join('|');
-
-  // a department change selects all of the new departments' types
-  useEffect(() => { setTypes(null); }, [typeOptionsKey]);
+  // ── Type (every type, all ticked by default) ──────────────────────────────
+  const typeOptions = useMemo(
+    () => ((meta && meta.types) || []).map(t => ({ value: t.key, label: t.name })),
+    [meta]
+  );
   const selectedTypes = useMemo(
     () => (types === null ? typeOptions.map(o => o.value) : types),
     [types, typeOptions]
@@ -256,11 +227,11 @@ function BuyerGMROI() {
   // ── Supplier (carrying one of the chosen types) ────────────────────────────
   const supplierOptions = useMemo(() => {
     if (!meta) return [];
-    const ts = new Set(selectedTypes.map(t => (t === noType ? noType : lc(t))));
+    const ts = new Set(selectedTypes);
     return (meta.suppliers || [])
       .filter(s => s.types === null || (s.types || []).some(t => ts.has(lc(t))))
       .map(s => ({ value: s.name, label: s.name }));
-  }, [meta, selectedTypes, noType]);
+  }, [meta, selectedTypes]);
   const supplierOptionsKey = supplierOptions.map(o => o.value).join('|');
 
   // drop ticked suppliers that are no longer offered
@@ -294,7 +265,7 @@ function BuyerGMROI() {
     setRange({ from: maxDate(customFrom, dataFrom), to: customTo > dataTo ? dataTo : customTo });
   };
 
-  // shared query (period + Type + Supplier + DC); Department is added per call
+  // shared query (period + Type + Supplier + DC)
   const filterQuery = useMemo(() => {
     const p = new URLSearchParams();
     if (range) { p.set('from', range.from); p.set('to', range.to); }
@@ -305,15 +276,14 @@ function BuyerGMROI() {
   }, [range, allTypes, selectedTypes, suppliers, dc]);
   const filterKey = filterQuery.toString();
 
-  const nothingChosen = depts !== null && (!depts.length || !selectedTypes.length);
+  const nothingChosen = !!meta && !selectedTypes.length;
 
   // ── summary ────────────────────────────────────────────────────────────────
   useEffect(() => {
-    if (!range || depts === null) return;
+    if (!range) return;
     if (nothingChosen) { setSummary(null); return; }
     const id = ++reqId.current;
     const p = new URLSearchParams(filterQuery);
-    p.set('depts', depts.join(','));
     setLoading(true);
     setError('');
     setSkuData({});
@@ -322,14 +292,14 @@ function BuyerGMROI() {
       .then(d => { if (id === reqId.current) setSummary(d); })
       .catch(e => { if (id === reqId.current) { setSummary(null); setError(e.message); } })
       .finally(() => { if (id === reqId.current) setLoading(false); });
-  }, [range, depts, filterKey, nothingChosen]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [range, filterKey, nothingChosen]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── SKUs of one supplier ───────────────────────────────────────────────────
-  const loadSkus = useCallback((dept, sup) => {
+  const loadSkus = useCallback((typeRow, sup) => {
     const key = sup.key;
     setSkuData(s => ({ ...s, [key]: { loading: true, rows: null, error: '', shown: SKU_PAGE } }));
     const p = new URLSearchParams(filterQuery);
-    p.set('dept', dept.key);
+    p.set('type', typeRow.key);
     p.set('supplier', sup.name);
     if (minInv > 0) p.set('minInv', String(minInv));
     fetch(`/api/gmroi/skus?${p.toString()}`)
@@ -341,7 +311,7 @@ function BuyerGMROI() {
   // re-load the open suppliers' SKUs after a filter change
   useEffect(() => {
     if (!summary) return;
-    for (const d of summary.departments) {
+    for (const d of summary.types) {
       for (const s of d.suppliers) {
         if (expanded.has(s.key) && !skuData[s.key]) loadSkus(d, s);
       }
@@ -433,6 +403,7 @@ function BuyerGMROI() {
     <span>
       {k.name}
       {k.discontinued ? <span style={dcBadge}>DC</span> : null}
+      {k.supplierConflict ? <span style={conflictBadge} title={`Supplier conflict: ${k.supplierConflict}`}>Supplier?</span> : null}
     </span>
   );
 
@@ -443,7 +414,7 @@ function BuyerGMROI() {
         {renderCells(summary.total, 0, { label: 'Total' })}
       </tr>
     );
-    for (const d of sortRows(summary.departments, sort)) {
+    for (const d of sortRows(summary.types, sort)) {
       const dOpen = expanded.has(d.key);
       const dTh = d.groupId ? thresholds[d.groupId] : null;
       body.push(
@@ -558,10 +529,6 @@ function BuyerGMROI() {
                       </>
                     )}
                     <div style={{ width: 170 }}>
-                      <MultiSelectDropdown label="Department" options={deptOptions} selected={depts || []} onChange={setDepts}
-                        placeholder="None" showSelectAll formatDisplay={countDisplay('None')} />
-                    </div>
-                    <div style={{ width: 170 }}>
                       <MultiSelectDropdown label="Type" options={typeOptions} selected={selectedTypes} onChange={setTypes}
                         placeholder="None" showSelectAll formatDisplay={countDisplay('None')} />
                     </div>
@@ -571,7 +538,7 @@ function BuyerGMROI() {
                     </div>
                     <div style={{ width: 160 }}>
                       <Select label="Discontinued" value={dc} onChange={setDc}
-                        options={[{ label: 'Include DC', value: 'all' }, { label: 'Exclude DC', value: 'exclude' }, { label: 'Only DC', value: 'only' }]} />
+                        options={[{ label: 'ALL', value: 'all' }, { label: 'REG', value: 'exclude' }, { label: 'DC', value: 'only' }]} />
                     </div>
                   </InlineStack>
                   <InlineStack gap="300" blockAlign="end" wrap>
@@ -589,7 +556,7 @@ function BuyerGMROI() {
                     <div style={{ width: 320 }} onKeyDown={(e) => { if (e.key === 'Enter') runSearch(); }}>
                       <TextField
                         label={(
-                          <Tooltip content="Find one SKU by barcode, SKU or name and see its numbers for the chosen period. Searches every department and ignores the other filters. Press Enter." dismissOnMouseOut width="wide">
+                          <Tooltip content="Find one SKU by barcode, SKU or name and see its numbers for the chosen period. Searches every type and ignores the other filters. Press Enter." dismissOnMouseOut width="wide">
                             <span style={hintLabel}>Find SKU</span>
                           </Tooltip>
                         )}
@@ -609,7 +576,13 @@ function BuyerGMROI() {
               </Card>
             )}
 
-            {nothingChosen && dataTo && <Banner tone="info">Choose at least one department and one type.</Banner>}
+            {nothingChosen && dataTo && <Banner tone="info">Choose at least one type.</Banner>}
+            {meta && meta.conflictCount > 0 && (
+              <Banner tone="warning" title={`${meta.conflictCount} SKU${meta.conflictCount === 1 ? ' has' : 's have'} more than one supplier and no supplier rule fits`}
+                action={{ content: 'See the list', onAction: () => navigate('/buyer/gmroi/settings') }}>
+                <p>They are counted under their first supplier (normally Supplier A) until the metafields are fixed.</p>
+              </Banner>
+            )}
             {error && <Banner tone="critical">{error}</Banner>}
           </BlockStack>
         </Layout.Section>
@@ -640,7 +613,7 @@ function BuyerGMROI() {
                             {renderCells(k, 0, {
                               th: k.groupId ? thresholds[k.groupId] : null,
                               label: skuLabel(k),
-                              sub: [k.barcode, `${k.deptName} › ${k.supplier}`].filter(Boolean).join(' · '),
+                              sub: [k.barcode, `${k.typeName} › ${k.supplier}`].filter(Boolean).join(' · '),
                             })}
                           </tr>
                         ))}

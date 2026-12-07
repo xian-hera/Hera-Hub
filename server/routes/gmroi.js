@@ -1,11 +1,13 @@
 // Purchasing › GMROI (2026-12-07, Hera — claude/GMROI_SPEC.md). Mounted at /api/gmroi.
 //
-//   GET  /meta       sync status, data range, departments, suppliers (po_suppliers + types),
-//                    unassigned types, vendors (no longer used by the page), settings
-//   GET  /summary    ?from&to&depts=g1,g2,unassigned&types=["hair"]&suppliers=["x"]&dc=all|only|exclude
-//                    (vendors=["a"] still accepted)
-//                    → total + departments (each with its suppliers)
-//   GET  /skus       same + &dept=<key>&supplier=<name>&minInv=<dollars>
+//   GET  /meta       sync status, data range, departments, types (Type filter),
+//                    suppliers (po_suppliers + types), conflictCount, settings,
+//                    vendors (no longer used by the page)
+//   GET  /summary    ?from&to&types=["hair"]&suppliers=["x"]&dc=all|only|exclude
+//                    (depts=… and vendors=[…] still accepted, the page no longer sends them)
+//                    → total + types (each with its suppliers)
+//   GET  /skus       same + &type=<type key>&supplier=<name>&minInv=<dollars>
+//   GET  /supplier-conflicts   SKUs with 2+ suppliers no rule fits (Settings)
 //   GET  /search     ?from&to&q=<barcode / SKU / name>  (2026-12-07) — one SKU's numbers
 //   GET  /settings   PUT /settings { excludedGroupId, thresholds }
 //   POST /sync       start a sync now (runs in the background)
@@ -47,7 +49,7 @@ async function parsePeriod(q) {
 router.get('/meta', async (req, res) => {
   try {
     const [status, ctx, vendors, suppliers] = await Promise.all([G.getStatus(), G.departmentContext(), G.vendors(), G.suppliers()]);
-    const unassignedTypes = await G.unassignedTypes(ctx);
+    const [types, conflicts] = await Promise.all([G.allTypes(ctx), G.supplierConflicts(ctx)]);
     res.json({
       status,
       groups: ctx.groups.map(g => ({ id: g.id, name: g.name, types: g.types || [] })),
@@ -55,8 +57,9 @@ router.get('/meta', async (req, res) => {
       settings: ctx.settings,
       vendors,
       suppliers,
-      unassignedTypes,
+      types,
       noType: G.NO_TYPE,
+      conflictCount: conflicts.length,
     });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -73,11 +76,12 @@ router.get('/skus', async (req, res) => {
   try {
     const p = await parsePeriod(req.query);
     if (p.error) return res.status(p.status).json({ error: p.error });
-    const dept = String(req.query.dept || '');
+    // type = the type row's key (2026-12-07 rev. 3: Type → Supplier → SKU)
+    const type = String(req.query.type || '');
     const supplier = String(req.query.supplier || '');
-    if (!dept || !supplier) return res.status(400).json({ error: 'dept and supplier are required.' });
+    if (!type || !supplier) return res.status(400).json({ error: 'type and supplier are required.' });
     const minInv = Number(req.query.minInv) > 0 ? Number(req.query.minInv) : 0;
-    res.json(await G.skus(p.from, p.to, dept, supplier, parseFilters(req.query), minInv));
+    res.json(await G.skus(p.from, p.to, type, supplier, parseFilters(req.query), minInv));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -102,10 +106,19 @@ router.put('/settings', async (req, res) => {
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
+// SKUs with 2+ different suppliers that no rule fits (Settings card).
+router.get('/supplier-conflicts', async (req, res) => {
+  try {
+    const ctx = await G.departmentContext();
+    res.json({ rules: G.SUPPLIER_RULES, rows: await G.supplierConflicts(ctx) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 router.post('/sync', async (req, res) => {
   const st = await G.getStatus();
   if (st.running) return res.json({ started: false, status: st });
-  G.runSync('manual').catch(() => {});
+  // "Update now" also re-reads the products (types, suppliers, DC)
+  G.runSync('manual', { forceAttrs: true }).catch(() => {});
   res.json({ started: true });
 });
 

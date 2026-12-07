@@ -164,25 +164,46 @@ const status = { running: false, phase: null, day: null, startedAt: null, finish
 function setStatus(p) { Object.assign(status, p); }
 
 // ── 1. variant attributes ────────────────────────────────────────────────────
-function splitNk(nk) {
-  if (!nk || !String(nk).includes('.')) return null;
-  const s = String(nk); const i = s.indexOf('.');
-  return { namespace: s.slice(0, i), key: s.slice(i + 1) };
-}
+// Supplier rule (2026-12-07, Hera). Supplier A / B / C = the variant
+// metafields custom.supplier_a_name / _b_name / _c_name.
+//   • one supplier (or the same name in several fields) → that supplier;
+//   • exactly two different suppliers:
+//       PK INTERNATIONAL + EBD GROUP INC      → the value of Supplier B
+//       PK INTERNATIONAL + ASUNG TRADING INC  → the value of Supplier B
+//       EBD GROUP INC    + ASUNG TRADING INC  → the value of Supplier C
+//   • anything else with 2+ different suppliers (no rule fits, three
+//     different suppliers, or the field the rule picks is empty) → counted
+//     under the first filled field (normally A) and listed in Settings as a
+//     conflict.
+// Names compare without case / surrounding spaces. Replaces the earlier
+// "1st supplier group of PO Settings" choice of the main supplier.
+const SUPPLIER_FIELDS = ['a', 'b', 'c'];
+const SUPPLIER_RULES = [
+  { id: 'A', pair: ['PK INTERNATIONAL', 'EBD GROUP INC'], pick: 'b' },
+  { id: 'B', pair: ['PK INTERNATIONAL', 'ASUNG TRADING INC'], pick: 'b' },
+  { id: 'C', pair: ['EBD GROUP INC', 'ASUNG TRADING INC'], pick: 'c' },
+];
+const upper = (s) => String(s == null ? '' : s).trim().toUpperCase();
 
-async function supplierMetafield() {
-  const groups = (await getSetting('po_metafield_groups', [])) || [];
-  const g = Array.isArray(groups) && groups[0] && groups[0].name;
-  const p = g && splitNk(g.namespaceKey);
-  if (p && /^[A-Za-z0-9_-]+$/.test(p.namespace) && /^[A-Za-z0-9_-]+$/.test(p.key)) {
-    return { level: g.type === 'product' ? 'product' : 'variant', ...p };
+function resolveSupplier(vals) {
+  const filled = SUPPLIER_FIELDS.filter(k => vals[k]);
+  if (!filled.length) return { supplier: null, conflict: null };
+  const first = vals[filled[0]];
+  const distinct = [...new Set(filled.map(k => upper(vals[k])))];
+  if (distinct.length === 1) return { supplier: first, conflict: null };
+  if (distinct.length === 2) {
+    const rule = SUPPLIER_RULES.find(r => r.pair.every(n => distinct.includes(n)));
+    if (rule) {
+      const picked = vals[rule.pick];
+      if (picked) return { supplier: picked, conflict: null };
+      return { supplier: first, conflict: `Rule ${rule.id} picks Supplier ${rule.pick.toUpperCase()}, which is empty` };
+    }
+    return { supplier: first, conflict: 'No rule for these two suppliers' };
   }
-  return { level: 'variant', namespace: 'custom', key: 'supplier_a_name' };
+  return { supplier: first, conflict: 'Three different suppliers' };
 }
 
 async function syncAttributes(day) {
-  const sm = await supplierMetafield();
-  const supField = `supplier: metafield(namespace: "${sm.namespace}", key: "${sm.key}") { value }`;
   const query = `query($cursor: String) {
     productVariants(first: 250, after: $cursor) {
       pageInfo { hasNextPage endCursor }
@@ -190,8 +211,10 @@ async function syncAttributes(day) {
         id sku barcode title
         cname: metafield(namespace: "custom", key: "name") { value }
         dc: metafield(namespace: "custom", key: "discontinued") { value }
-        ${sm.level === 'variant' ? supField : ''}
-        product { id title productType vendor status ${sm.level === 'product' ? supField : ''} }
+        supA: metafield(namespace: "custom", key: "supplier_a_name") { value }
+        supB: metafield(namespace: "custom", key: "supplier_b_name") { value }
+        supC: metafield(namespace: "custom", key: "supplier_c_name") { value }
+        product { id title productType vendor status }
       }
     }
   }`;
@@ -210,20 +233,25 @@ async function syncAttributes(day) {
     const data = await gql(query, { cursor });
     const page = data && data.productVariants;
     if (!page) break;
-    const vRows = { id: [], pid: [], sku: [], barcode: [], cname: [], ptitle: [], vtitle: [], pstatus: [] };
+    const vRows = { id: [], pid: [], sku: [], barcode: [], cname: [], ptitle: [], vtitle: [], pstatus: [], sa: [], sb: [], sc: [], conflict: [] };
     const aRows = { id: [], type: [], vendor: [], supplier: [], dc: [] };
     for (const v of page.nodes) {
       const id = numericId(v.id);
       if (!id) continue;
       const p = v.product || {};
-      const supRaw = sm.level === 'product' ? (p.supplier && p.supplier.value) : (v.supplier && v.supplier.value);
-      const supplier = String(supRaw || '').trim() || null;
+      const raw = {
+        a: String((v.supA && v.supA.value) || '').trim() || null,
+        b: String((v.supB && v.supB.value) || '').trim() || null,
+        c: String((v.supC && v.supC.value) || '').trim() || null,
+      };
+      const { supplier, conflict } = resolveSupplier(raw);
       const type = String(p.productType || '').trim() || null;
       const vendor = String(p.vendor || '').trim() || null;
       const dc = lc(v.dc && v.dc.value) === 'true';
       vRows.id.push(id); vRows.pid.push(numericId(p.id)); vRows.sku.push(v.sku || null); vRows.barcode.push(v.barcode || null);
       vRows.cname.push((v.cname && v.cname.value) || null); vRows.ptitle.push(p.title || null);
       vRows.vtitle.push(v.title || null); vRows.pstatus.push(p.status || null);
+      vRows.sa.push(raw.a); vRows.sb.push(raw.b); vRows.sc.push(raw.c); vRows.conflict.push(conflict);
       const old = latest.get(id);
       if (!old || old.product_type !== type || old.vendor !== vendor || old.supplier !== supplier || !!old.discontinued !== dc) {
         aRows.id.push(id); aRows.type.push(type); aRows.vendor.push(vendor); aRows.supplier.push(supplier); aRows.dc.push(dc);
@@ -233,12 +261,16 @@ async function syncAttributes(day) {
     }
     if (vRows.id.length) {
       await pool.query(
-        `INSERT INTO gmroi_variants (variant_id, product_id, sku, barcode, custom_name, product_title, variant_title, product_status, updated_at)
-         SELECT *, NOW() FROM unnest($1::bigint[], $2::bigint[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])
+        `INSERT INTO gmroi_variants (variant_id, product_id, sku, barcode, custom_name, product_title, variant_title, product_status,
+                                     supplier_a, supplier_b, supplier_c, supplier_conflict, updated_at)
+         SELECT *, NOW() FROM unnest($1::bigint[], $2::bigint[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[],
+                                     $9::text[], $10::text[], $11::text[], $12::text[])
          ON CONFLICT (variant_id) DO UPDATE SET product_id = EXCLUDED.product_id, sku = EXCLUDED.sku, barcode = EXCLUDED.barcode,
            custom_name = EXCLUDED.custom_name, product_title = EXCLUDED.product_title, variant_title = EXCLUDED.variant_title,
-           product_status = EXCLUDED.product_status, updated_at = NOW()`,
-        [vRows.id, vRows.pid, vRows.sku, vRows.barcode, vRows.cname, vRows.ptitle, vRows.vtitle, vRows.pstatus]
+           product_status = EXCLUDED.product_status, supplier_a = EXCLUDED.supplier_a, supplier_b = EXCLUDED.supplier_b,
+           supplier_c = EXCLUDED.supplier_c, supplier_conflict = EXCLUDED.supplier_conflict, updated_at = NOW()`,
+        [vRows.id, vRows.pid, vRows.sku, vRows.barcode, vRows.cname, vRows.ptitle, vRows.vtitle, vRows.pstatus,
+          vRows.sa, vRows.sb, vRows.sc, vRows.conflict]
       );
     }
     if (aRows.id.length) {
@@ -358,7 +390,11 @@ async function syncDay(day, open) {
   ins.id.forEach((id, i) => open.set(id, { units: ins.units[i], value: ins.value[i] }));
 }
 
-async function runSync(reason) {
+// Bump when the way attributes are read changes, so the next run re-reads
+// the products the same day (2 = supplier rule, 2026-12-07).
+const ATTR_VERSION = 2;
+
+async function runSync(reason, opts = {}) {
   if (running) return { skipped: true };
   running = true;
   gapMs = MIN_GAP_MS;
@@ -367,11 +403,11 @@ async function runSync(reason) {
   try {
     const today = torontoToday();
     let state = await getState();
-    if (state.attrDay !== today) {
+    if (state.attrDay !== today || state.attrVersion !== ATTR_VERSION || opts.forceAttrs) {
       setStatus({ phase: 'Reading products' });
       const n = await syncAttributes(today);
       state = await getState();
-      await setSetting(STATE_KEY, { ...state, attrDay: today });
+      await setSetting(STATE_KEY, { ...state, attrDay: today, attrVersion: ATTR_VERSION });
       clearCache();
       console.log(`[gmroi] attributes: ${n} variants`);
     }
@@ -600,52 +636,63 @@ function deptKeyOf(v, ctx) {
 
 const supplierKey = (v) => v.supplier || UNKNOWN_SUPPLIER;
 
+// Level 1 = product type (2026-12-07 rev. 3, Hera: no Department level —
+// Type → Supplier → SKU). typeKey = lower-case type, NO_TYPE when empty.
+// groupId = the user group (department) the type belongs to, for colours.
+const typeKeyOf = (v) => lc(v.type) || NO_TYPE;
+function typeGroupId(typeKey, ctx) {
+  const dk = ctx.typeToDept.get(typeKey);
+  const d = dk ? ctx.departments.find(x => x.key === dk) : null;
+  return d ? d.id : null;
+}
+
 async function summary(from, to, filters) {
   const p = await computePeriod(from, to);
   const ctx = await departmentContext();
   const total = emptyAgg();
-  const depts = new Map(); // key → { agg, sup: Map }
+  const types = new Map(); // typeKey → { name, agg, sup: Map }
   for (const v of p.variants.values()) {
     const dk = deptKeyOf(v, ctx);
     if (!dk || !passes(v, filters)) continue;
     if (filters.depts && filters.depts.length && !filters.depts.includes(dk)) continue;
     if (!v.vd && !v.ns && !v.gp && !v.endVal && !v.units) continue;
     addTo(total, v);
-    if (!depts.has(dk)) depts.set(dk, { agg: emptyAgg(), sup: new Map() });
-    const d = depts.get(dk);
-    addTo(d.agg, v);
-    const sk = supplierKey(v);
-    if (!d.sup.has(sk)) d.sup.set(sk, emptyAgg());
-    addTo(d.sup.get(sk), v);
+    const tk = typeKeyOf(v);
+    if (!types.has(tk)) types.set(tk, { name: v.type ? String(v.type).trim() : '(No type)', agg: emptyAgg(), sup: new Map() });
+    const t = types.get(tk);
+    addTo(t.agg, v);
+    // suppliers group without case ("EBD GROUP INC" = "ebd group inc"); the
+    // first spelling seen is shown
+    const sk = lc(supplierKey(v));
+    if (!t.sup.has(sk)) t.sup.set(sk, { name: supplierKey(v), agg: emptyAgg() });
+    addTo(t.sup.get(sk).agg, v);
   }
-  const names = new Map(ctx.departments.map(d => [d.key, d]));
-  const departments = [];
-  for (const [key, d] of depts) {
-    const meta = names.get(key);
-    departments.push({
+  const out = [];
+  for (const [key, t] of types) {
+    out.push({
       key,
-      groupId: meta ? meta.id : null,
-      name: meta ? meta.name : UNASSIGNED.name,
-      ...finalize(d.agg, p, total),
-      suppliers: [...d.sup.entries()].map(([name, a]) => ({
-        key: `${key}|${name}`, name, unknown: name === UNKNOWN_SUPPLIER, ...finalize(a, p, d.agg),
+      groupId: typeGroupId(key, ctx),
+      name: t.name,
+      ...finalize(t.agg, p, total),
+      suppliers: [...t.sup.entries()].map(([sk, x]) => ({
+        key: `${key}|${sk}`, name: x.name, unknown: x.name === UNKNOWN_SUPPLIER, ...finalize(x.agg, p, t.agg),
       })),
     });
   }
   return {
     from: p.from, to: p.to, days: p.days, prevFrom: p.prevFrom, prevTo: p.prevTo,
     total: finalize(total, p, null),
-    departments,
+    types: out,
   };
 }
 
-async function skus(from, to, deptKey, supplierName, filters, minAvgInv) {
+async function skus(from, to, typeKey, supplierName, filters, minAvgInv) {
   const p = await computePeriod(from, to);
   const ctx = await departmentContext();
   const parent = emptyAgg();
   const list = [];
   for (const [id, v] of p.variants) {
-    if (deptKeyOf(v, ctx) !== deptKey || supplierKey(v) !== supplierName || !passes(v, filters)) continue;
+    if (!deptKeyOf(v, ctx) || typeKeyOf(v) !== typeKey || lc(supplierKey(v)) !== lc(supplierName) || !passes(v, filters)) continue;
     if (!v.vd && !v.ns && !v.gp && !v.endVal && !v.units) continue;
     addTo(parent, v);
     list.push([id, v]);
@@ -654,7 +701,7 @@ async function skus(from, to, deptKey, supplierName, filters, minAvgInv) {
   const info = new Map();
   if (ids.length) {
     const r = await pool.query(
-      `SELECT variant_id, product_id, sku, barcode, custom_name, product_title, variant_title, product_status
+      `SELECT variant_id, product_id, sku, barcode, custom_name, product_title, variant_title, product_status, supplier_conflict
          FROM gmroi_variants WHERE variant_id = ANY($1::bigint[])`,
       [ids]
     );
@@ -672,7 +719,7 @@ async function skus(from, to, deptKey, supplierName, filters, minAvgInv) {
       key: `v${id}`, variantId: id, productId: i.product_id ? String(i.product_id) : null,
       name: i.custom_name || title || `Variant ${id}`,
       barcode: i.barcode || null, sku: i.sku || null, vendor: v.vendor, type: v.type,
-      discontinued: v.dc, status: i.product_status || null,
+      discontinued: v.dc, status: i.product_status || null, supplierConflict: i.supplier_conflict || null,
       ...f,
     });
   }
@@ -680,15 +727,15 @@ async function skus(from, to, deptKey, supplierName, filters, minAvgInv) {
 }
 
 // Find SKUs by barcode / SKU / name (2026-12-07, Hera: "how do I see one
-// SKU's GMROI?"). Searches every department (only the excluded group's types
-// are left out) and ignores the page filters except the period. Shares are
-// against the SKU's own supplier row in its department. Max 50 results.
+// SKU's GMROI?"). Searches every type (only the excluded group's types are
+// left out) and ignores the page filters except the period. Shares are
+// against the SKU's own supplier row in its type. Max 50 results.
 async function search(from, to, q) {
   const term = String(q || '').trim();
   if (!term) return { rows: [] };
   const like = `%${term.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
   const r = await pool.query(
-    `SELECT variant_id, product_id, sku, barcode, custom_name, product_title, variant_title, product_status
+    `SELECT variant_id, product_id, sku, barcode, custom_name, product_title, variant_title, product_status, supplier_conflict
        FROM gmroi_variants
       WHERE barcode ILIKE $1 OR sku ILIKE $1 OR custom_name ILIKE $1 OR product_title ILIKE $1
       ORDER BY (barcode = $2 OR sku = $2) DESC, custom_name NULLS LAST
@@ -697,7 +744,6 @@ async function search(from, to, q) {
   );
   const p = await computePeriod(from, to);
   const ctx = await departmentContext();
-  const names = new Map(ctx.departments.map(d => [d.key, d]));
   const hits = [];
   for (const i of r.rows) {
     const id = String(i.variant_id);
@@ -705,31 +751,29 @@ async function search(from, to, q) {
     if (!v) continue;
     const dk = deptKeyOf(v, ctx);
     if (!dk) continue;
-    hits.push({ id, v, i, dk });
+    hits.push({ id, v, i, tk: typeKeyOf(v) });
     if (hits.length >= 50) break;
   }
-  // supplier rows of the hits (for the shares)
+  // supplier rows of the hits, inside their type (for the shares)
   const parents = new Map();
-  for (const h of hits) parents.set(`${h.dk}|${supplierKey(h.v)}`, emptyAgg());
+  for (const h of hits) parents.set(`${h.tk}|${lc(supplierKey(h.v))}`, emptyAgg());
   for (const v of p.variants.values()) {
-    const dk = deptKeyOf(v, ctx);
-    if (!dk) continue;
-    const a = parents.get(`${dk}|${supplierKey(v)}`);
+    if (!deptKeyOf(v, ctx)) continue;
+    const a = parents.get(`${typeKeyOf(v)}|${lc(supplierKey(v))}`);
     if (a) addTo(a, v);
   }
-  const rows = hits.map(({ id, v, i, dk }) => {
+  const rows = hits.map(({ id, v, i, tk }) => {
     const one = emptyAgg();
     addTo(one, v);
-    const meta = names.get(dk);
     const title = i.variant_title && i.variant_title !== 'Default Title' ? `${i.product_title || ''} - ${i.variant_title}` : i.product_title;
     return {
       key: `s${id}`, variantId: id, productId: i.product_id ? String(i.product_id) : null,
       name: i.custom_name || title || `Variant ${id}`,
       barcode: i.barcode || null, sku: i.sku || null, vendor: v.vendor, type: v.type,
       discontinued: v.dc, status: i.product_status || null,
-      deptKey: dk, deptName: meta ? meta.name : UNASSIGNED.name, groupId: meta ? meta.id : null,
-      supplier: supplierKey(v),
-      ...finalize(one, p, parents.get(`${dk}|${supplierKey(v)}`)),
+      typeKey: tk, typeName: v.type ? String(v.type).trim() : '(No type)', groupId: typeGroupId(tk, ctx),
+      supplier: supplierKey(v), supplierConflict: i.supplier_conflict || null,
+      ...finalize(one, p, parents.get(`${tk}|${lc(supplierKey(v))}`)),
     };
   });
   return { from: p.from, to: p.to, days: p.days, rows, more: r.rows.length >= 200 };
@@ -747,22 +791,51 @@ async function suppliers() {
   ];
 }
 
-// Product types in the data (latest attributes) that are in no user group —
-// the Type choices of "Unassigned". NO_TYPE when some SKUs have no type.
-async function unassignedTypes(ctx) {
+// Type filter choices (2026-12-07 rev. 3): every product type in the data
+// (latest attributes) except the excluded group's, + NO_TYPE when some SKUs
+// have no type. Every type is ticked by default for every user.
+async function allTypes(ctx) {
   const r = await pool.query(
     `SELECT DISTINCT product_type FROM (
        SELECT DISTINCT ON (variant_id) product_type FROM gmroi_attr_seg ORDER BY variant_id, start_day DESC
      ) x ORDER BY product_type NULLS LAST`
   );
   const out = [];
+  const seen = new Set();
   for (const x of r.rows) {
     const t = lc(x.product_type);
-    if (!t) { out.push(NO_TYPE); continue; }
-    if (ctx.excludedTypes.has(t) || ctx.typeToDept.has(t)) continue;
-    out.push(x.product_type);
+    const k = t || NO_TYPE;
+    if (seen.has(k) || (t && ctx.excludedTypes.has(t))) continue;
+    seen.add(k);
+    out.push({ key: k, name: t ? String(x.product_type).trim() : '(No type)', groupId: t ? typeGroupId(t, ctx) : null });
   }
   return out;
+}
+
+// SKUs with 2+ different suppliers that no rule fits (2026-12-07, Hera:
+// "show them"). The excluded group's types are left out.
+async function supplierConflicts(ctx) {
+  const r = await pool.query(
+    `SELECT v.variant_id, v.barcode, v.sku, v.custom_name, v.product_title, v.variant_title, v.product_status,
+            v.supplier_a, v.supplier_b, v.supplier_c, v.supplier_conflict, a.product_type, a.supplier, a.discontinued
+       FROM gmroi_variants v
+       LEFT JOIN LATERAL (
+         SELECT product_type, supplier, discontinued FROM gmroi_attr_seg s
+          WHERE s.variant_id = v.variant_id ORDER BY start_day DESC LIMIT 1
+       ) a ON TRUE
+      WHERE v.supplier_conflict IS NOT NULL
+      ORDER BY a.product_type NULLS LAST, v.custom_name NULLS LAST`
+  );
+  return r.rows
+    .filter(x => !ctx.excludedTypes.has(lc(x.product_type)))
+    .map(x => {
+      const title = x.variant_title && x.variant_title !== 'Default Title' ? `${x.product_title || ''} - ${x.variant_title}` : x.product_title;
+      return {
+        variantId: String(x.variant_id), barcode: x.barcode, sku: x.sku, name: x.custom_name || title || `Variant ${x.variant_id}`,
+        type: x.product_type, status: x.product_status, discontinued: !!x.discontinued,
+        a: x.supplier_a, b: x.supplier_b, c: x.supplier_c, reason: x.supplier_conflict, countedUnder: x.supplier || UNKNOWN_SUPPLIER,
+      };
+    });
 }
 
 async function vendors() {
@@ -778,7 +851,8 @@ module.exports = {
   DATA_START, OPENING_DAY, UNKNOWN_SUPPLIER,
   torontoToday, addDays, daysBetween, isIsoDate,
   runSync, getStatus, getSettings, saveSettings, loadGroups, departmentContext,
-  computePeriod, summary, skus, vendors, suppliers, unassignedTypes, search, clearCache, NO_TYPE,
+  computePeriod, summary, skus, vendors, suppliers, allTypes, supplierConflicts, search, clearCache, NO_TYPE,
+  SUPPLIER_RULES, _resolveSupplier: resolveSupplier,
   // for tests
   _finalize: finalize, _emptyAgg: emptyAgg, _addTo: addTo,
 };

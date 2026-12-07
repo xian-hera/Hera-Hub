@@ -68,6 +68,15 @@ async function ensureGmroiTables(client) {
       updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
+  // Supplier rule (2026-12-07, Hera): the raw Supplier A/B/C names and, when
+  // more than one is filled and no rule fits, the reason (shown in Settings).
+  await client.query(`
+    ALTER TABLE gmroi_variants
+      ADD COLUMN IF NOT EXISTS supplier_a TEXT,
+      ADD COLUMN IF NOT EXISTS supplier_b TEXT,
+      ADD COLUMN IF NOT EXISTS supplier_c TEXT,
+      ADD COLUMN IF NOT EXISTS supplier_conflict TEXT
+  `);
 }
 
 module.exports = { ensureGmroiTables };
