@@ -2,26 +2,36 @@
 //
 // GMROI = gross profit of the period ÷ average inventory at cost of the period
 // (average of every day's end-of-day value), shown annualised (× 365 ÷ days).
-// Company-wide only (no location split). Data from 2026-03-01 (the stores
-// moved to Shopify in Feb 2026); the 2026-02-28 inventory is the opening.
+// Data from 2026-03-01 (the stores moved to Shopify in Feb 2026); the
+// 2026-02-28 inventory is the opening.
+//
+// rev. 4 (2026-12-08, buyer feedback): PER LOCATION. Every number can be
+// limited to chosen locations. Locations = Shopify locations, except
+//   • HQ — left out entirely (Hera);
+//   • OTT(BACKUP) (old OTT01, retired 2026-11) — merged into today's OTT01;
+//   • "Online" (pos_location_id 0) = online sales; it has no stock of its own
+//     (online ships from MTL10 stock, but the buyer chose NOT to count online
+//     sales as MTL10), so with only Online picked the stock columns are empty.
+// Columns (per row, each for the period AND the compare period, + change):
+//   Net Sales · Gross Profit · Gross Margin · Average Inventory · GMROI ·
+//   In-Stock Rate · Inventory Turn (days) · Dusty Stock · DC % of Type ·
+//   DC % of All   — definitions in computeRow() below.
 //
 // SYNC (jobs/gmroiScheduler.js: 04:20 Toronto daily + shortly after boot)
-//   1. Variant attributes (all product statuses): type, vendor, main supplier
-//      (= the 1st supplier-name metafield of PO Settings, fallback
-//      custom.supplier_a_name), custom.discontinued, display fields.
-//      A new gmroi_attr_seg row only when a grouping attribute changed.
+//   1. Variant attributes (all product statuses): type, vendor, supplier
+//      (supplier rule by type, see resolveSupplier), custom.discontinued,
+//      display fields — a new gmroi_attr_seg row only when one changed. Also
+//      the Shopify location list (gmroi_locations).
 //   2. Every day after the last synced one up to yesterday, in order:
-//      ShopifyQL `inventory` (end-of-day units + value per variant) and
-//      `sales` (net sales, COGS, gross profit, items per variant). Paged by
-//      5000 rows (LIMIT/OFFSET). Each day is written in ONE transaction
-//      together with the progress marker, so a restart resumes at the next
-//      day. The first run back-fills from 2026-02-28 (~2000 ShopifyQL calls,
-//      takes a while — the page shows the progress).
+//      ShopifyQL `inventory_by_location` (end-of-day units + value per
+//      variant per location, ~150k rows a day) and `sales` by
+//      pos_location_id (net sales, COGS, gross profit, items). Paged by
+//      50 000 rows. Each day is written in ONE transaction with the progress
+//      marker (lastLocDay), so a restart resumes at the next day. The first
+//      run back-fills from 2026-02-28 (~1 400 ShopifyQL calls).
+//   The company-level tables of rev. 1–3 (gmroi_sales_daily, gmroi_inv_seg)
+//   are no longer written or read; they stay in the database untouched.
 //   Needs the read_reports scope.
-//
-// READ: computePeriod(from, to) builds per-variant numbers for a period and
-// the period before it (same length), cached for 15 min (cleared by a sync).
-// The routes group them department → supplier → SKU.
 
 const { pool } = require('../database/init');
 const { gql } = require('./shopifyGql');
@@ -30,7 +40,7 @@ const { getSetting, setSetting } = require('./productData');
 const TZ = 'America/Toronto';
 const DATA_START = '2026-03-01';
 const OPENING_DAY = '2026-02-28';
-const PAGE = 5000;
+const PAGE = 50000; // rows per ShopifyQL call (50 000 works, 2026-12-08)
 const STATE_KEY = 'gmroi_sync_state';
 const SETTINGS_KEY = 'gmroi_settings';
 const UNASSIGNED = { key: 'unassigned', name: 'Unassigned' };
@@ -297,89 +307,159 @@ async function syncAttributes(day) {
   return count;
 }
 
-// ── 2. one day of inventory + sales ──────────────────────────────────────────
-async function loadOpenSegments() {
-  const r = await pool.query('SELECT variant_id, units, value_cents FROM gmroi_inv_seg WHERE end_day IS NULL');
+// ── locations ────────────────────────────────────────────────────────────────
+// Online sales come with pos_location_id 0. HQ is left out; OTT(BACKUP) is
+// counted as OTT01 (same store after the 2026-11 merge,
+// claude/OTT_LOCATION_RENAME_2026-11.md).
+const ONLINE_ID = '0';
+const LOCATION_MERGE = { '35241689161': '107682038070' }; // OTT(BACKUP) → OTT01
+const LOCATION_SKIP_NAMES = ['hq'];
+
+async function syncLocations() {
+  const data = await gql(`query { locations(first: 100, includeInactive: true) { nodes { id name isActive } } }`, {});
+  const nodes = (data && data.locations && data.locations.nodes) || [];
+  for (const n of nodes) {
+    const id = numericId(n.id);
+    if (!id) continue;
+    await pool.query(
+      `INSERT INTO gmroi_locations (location_id, name, active, updated_at) VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (location_id) DO UPDATE SET name = EXCLUDED.name, active = EXCLUDED.active, updated_at = NOW()`,
+      [id, n.name, !!n.isActive]
+    );
+  }
+  return nodes.length;
+}
+
+async function locationRules() {
+  const r = await pool.query('SELECT location_id, name FROM gmroi_locations');
+  const skip = new Set();
+  for (const x of r.rows) if (LOCATION_SKIP_NAMES.includes(lc(x.name))) skip.add(String(x.location_id));
+  return { skip };
+}
+
+// raw Shopify location id → the id we store under, or null to leave out
+function mapLocation(raw, rules) {
+  const id = raw === null || raw === undefined || raw === '' ? ONLINE_ID : String(raw);
+  if (rules.skip.has(id)) return null;
+  return LOCATION_MERGE[id] || id;
+}
+
+// Locations for the filter: every stored location except the left-out and
+// merged ones, + Online.
+async function locations() {
+  const rules = await locationRules();
+  const r = await pool.query('SELECT location_id, name, active FROM gmroi_locations ORDER BY name');
+  const out = [];
+  for (const x of r.rows) {
+    const id = String(x.location_id);
+    if (rules.skip.has(id) || LOCATION_MERGE[id]) continue;
+    out.push({ id, name: x.name, active: x.active });
+  }
+  out.push({ id: ONLINE_ID, name: 'Online', active: true, online: true });
+  return out;
+}
+
+// ── 2. one day of inventory + sales, per location ───────────────────────────
+const segKey = (v, l) => `${v}|${l}`;
+
+async function loadOpenLocSegments() {
+  const r = await pool.query('SELECT variant_id, location_id, units, value_cents FROM gmroi_inv_loc_seg WHERE end_day IS NULL');
   const m = new Map();
-  for (const x of r.rows) m.set(String(x.variant_id), { units: Number(x.units), value: Number(x.value_cents) });
+  for (const x of r.rows) m.set(segKey(x.variant_id, x.location_id), { units: Number(x.units), value: Number(x.value_cents) });
   return m;
 }
 
-async function syncDay(day, open) {
+async function syncLocDay(day, open, rules) {
   const inv = await fetchAllRows(
-    `FROM inventory SHOW ending_inventory_units, ending_inventory_value GROUP BY product_variant_id ` +
-    `HAVING ending_inventory_units != 0 SINCE ${day} UNTIL ${day} ORDER BY product_variant_id ASC`
+    `FROM inventory_by_location SHOW ending_inventory_units_at_location, ending_inventory_value_at_location ` +
+    `GROUP BY product_variant_id, inventory_location_id HAVING ending_inventory_units_at_location != 0 ` +
+    `SINCE ${day} UNTIL ${day} ORDER BY product_variant_id, inventory_location_id ASC`
   );
   const sales = day >= DATA_START ? await fetchAllRows(
-    `FROM sales SHOW net_sales, cost_of_goods_sold, gross_profit, net_items_sold GROUP BY product_variant_id ` +
-    `SINCE ${day} UNTIL ${day} ORDER BY product_variant_id ASC`
+    `FROM sales SHOW net_sales, cost_of_goods_sold, gross_profit, net_items_sold GROUP BY product_variant_id, pos_location_id ` +
+    `SINCE ${day} UNTIL ${day} ORDER BY product_variant_id, pos_location_id ASC`
   ) : [];
 
-  // inventory → segment changes
+  // inventory → segment changes (merged locations add up)
   const seen = new Map();
   for (const row of inv) {
-    const id = row.product_variant_id == null ? null : String(row.product_variant_id);
-    if (!id || !/^\d+$/.test(id)) continue;
-    const prev = seen.get(id);
-    const units = toInt(row.ending_inventory_units) + (prev ? prev.units : 0);
-    const value = toCents(row.ending_inventory_value) + (prev ? prev.value : 0);
-    seen.set(id, { units, value });
+    const v = row.product_variant_id == null ? null : String(row.product_variant_id);
+    if (!v || !/^\d+$/.test(v)) continue;
+    const l = mapLocation(row.inventory_location_id, rules);
+    if (l === null || l === ONLINE_ID) continue;
+    const k = segKey(v, l);
+    const prev = seen.get(k);
+    seen.set(k, {
+      v, l,
+      units: toInt(row.ending_inventory_units_at_location) + (prev ? prev.units : 0),
+      value: toCents(row.ending_inventory_value_at_location) + (prev ? prev.value : 0),
+    });
   }
-  const close = [];
-  const ins = { id: [], units: [], value: [] };
-  for (const [id, cur] of seen) {
-    const o = open.get(id);
+  const close = { v: [], l: [] };
+  const ins = { v: [], l: [], units: [], value: [] };
+  for (const [k, cur] of seen) {
+    const o = open.get(k);
     if (o && o.units === cur.units && o.value === cur.value) continue;
-    if (o) close.push(id);
-    ins.id.push(id); ins.units.push(cur.units); ins.value.push(cur.value);
+    if (o) { close.v.push(cur.v); close.l.push(cur.l); }
+    ins.v.push(cur.v); ins.l.push(cur.l); ins.units.push(cur.units); ins.value.push(cur.value);
   }
-  for (const id of open.keys()) if (!seen.has(id)) close.push(id);
+  for (const k of open.keys()) {
+    if (seen.has(k)) continue;
+    const [v, l] = k.split('|');
+    close.v.push(v); close.l.push(l);
+  }
 
   // sales rows
-  const s = { id: [], ns: [], cogs: [], gp: [], units: [] };
+  const s = { v: [], l: [], ns: [], cogs: [], gp: [], units: [] };
   const sIdx = new Map();
   for (const row of sales) {
-    const id = row.product_variant_id == null ? null : String(row.product_variant_id);
-    if (!id || !/^\d+$/.test(id)) continue;
+    const v = row.product_variant_id == null ? null : String(row.product_variant_id);
+    if (!v || !/^\d+$/.test(v)) continue;
+    const l = mapLocation(row.pos_location_id, rules);
+    if (l === null) continue;
     const ns = toCents(row.net_sales); const cogs = toCents(row.cost_of_goods_sold);
     const gp = toCents(row.gross_profit); const u = toInt(row.net_items_sold);
     if (!ns && !cogs && !gp && !u) continue;
-    if (sIdx.has(id)) {
-      const i = sIdx.get(id);
+    const k = segKey(v, l);
+    if (sIdx.has(k)) {
+      const i = sIdx.get(k);
       s.ns[i] += ns; s.cogs[i] += cogs; s.gp[i] += gp; s.units[i] += u;
     } else {
-      sIdx.set(id, s.id.length);
-      s.id.push(id); s.ns.push(ns); s.cogs.push(cogs); s.gp.push(gp); s.units.push(u);
+      sIdx.set(k, s.v.length);
+      s.v.push(v); s.l.push(l); s.ns.push(ns); s.cogs.push(cogs); s.gp.push(gp); s.units.push(u);
     }
   }
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    if (close.length) {
+    if (close.v.length) {
       await client.query(
-        `UPDATE gmroi_inv_seg SET end_day = $1::date WHERE end_day IS NULL AND variant_id = ANY($2::bigint[])`,
-        [addDays(day, -1), close]
+        `UPDATE gmroi_inv_loc_seg g SET end_day = $1::date
+           FROM unnest($2::bigint[], $3::bigint[]) AS u(v, l)
+          WHERE g.end_day IS NULL AND g.variant_id = u.v AND g.location_id = u.l`,
+        [addDays(day, -1), close.v, close.l]
       );
     }
-    if (ins.id.length) {
+    if (ins.v.length) {
       await client.query(
-        `INSERT INTO gmroi_inv_seg (variant_id, start_day, end_day, units, value_cents)
-         SELECT u.id, $1::date, NULL, u.n, u.v FROM unnest($2::bigint[], $3::int[], $4::bigint[]) AS u(id, n, v)
-         ON CONFLICT (variant_id, start_day) DO UPDATE SET end_day = NULL, units = EXCLUDED.units, value_cents = EXCLUDED.value_cents`,
-        [day, ins.id, ins.units, ins.value]
+        `INSERT INTO gmroi_inv_loc_seg (variant_id, location_id, start_day, end_day, units, value_cents)
+         SELECT u.v, u.l, $1::date, NULL, u.n, u.c FROM unnest($2::bigint[], $3::bigint[], $4::int[], $5::bigint[]) AS u(v, l, n, c)
+         ON CONFLICT (variant_id, location_id, start_day) DO UPDATE SET end_day = NULL, units = EXCLUDED.units, value_cents = EXCLUDED.value_cents`,
+        [day, ins.v, ins.l, ins.units, ins.value]
       );
     }
-    await client.query('DELETE FROM gmroi_sales_daily WHERE day = $1::date', [day]);
-    if (s.id.length) {
+    await client.query('DELETE FROM gmroi_sales_loc_daily WHERE day = $1::date', [day]);
+    if (s.v.length) {
       await client.query(
-        `INSERT INTO gmroi_sales_daily (day, variant_id, net_sales_cents, cogs_cents, gp_cents, units)
-         SELECT $1::date, u.id, u.ns, u.c, u.g, u.n FROM unnest($2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::int[]) AS u(id, ns, c, g, n)`,
-        [day, s.id, s.ns, s.cogs, s.gp, s.units]
+        `INSERT INTO gmroi_sales_loc_daily (day, variant_id, location_id, net_sales_cents, cogs_cents, gp_cents, units)
+         SELECT $1::date, u.v, u.l, u.ns, u.c, u.g, u.n
+           FROM unnest($2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[], $7::int[]) AS u(v, l, ns, c, g, n)`,
+        [day, s.v, s.l, s.ns, s.cogs, s.gp, s.units]
       );
     }
     const state = (await client.query(`SELECT value FROM app_settings WHERE key = $1`, [STATE_KEY])).rows[0];
-    const next = { ...((state && state.value) || {}), lastDay: day };
+    const next = { ...((state && state.value) || {}), lastLocDay: day };
     await client.query(
       `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2::jsonb, NOW())
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
@@ -394,8 +474,8 @@ async function syncDay(day, open) {
   }
 
   // the in-memory open segments now match the database
-  for (const id of close) open.delete(id);
-  ins.id.forEach((id, i) => open.set(id, { units: ins.units[i], value: ins.value[i] }));
+  close.v.forEach((v, i) => open.delete(segKey(v, close.l[i])));
+  ins.v.forEach((v, i) => open.set(segKey(v, ins.l[i]), { units: ins.units[i], value: ins.value[i] }));
 }
 
 // Bump when the way attributes are read changes, so the next run re-reads
@@ -412,7 +492,10 @@ async function runSync(reason, opts = {}) {
   try {
     const today = torontoToday();
     let state = await getState();
-    if (state.attrDay !== today || state.attrVersion !== ATTR_VERSION || opts.forceAttrs) {
+    const noLocations = Number((await pool.query('SELECT COUNT(*) AS n FROM gmroi_locations')).rows[0].n) === 0;
+    if (state.attrDay !== today || state.attrVersion !== ATTR_VERSION || opts.forceAttrs || noLocations) {
+      setStatus({ phase: 'Reading locations' });
+      await syncLocations();
       setStatus({ phase: 'Reading products' });
       const n = await syncAttributes(today);
       state = await getState();
@@ -422,12 +505,13 @@ async function runSync(reason, opts = {}) {
     }
     const yesterday = addDays(today, -1);
     state = await getState();
-    let day = state.lastDay ? addDays(state.lastDay, 1) : OPENING_DAY;
+    let day = state.lastLocDay ? addDays(state.lastLocDay, 1) : OPENING_DAY;
     if (day <= yesterday) {
-      const open = await loadOpenSegments();
+      const open = await loadOpenLocSegments();
+      const rules = await locationRules();
       while (day <= yesterday) {
         setStatus({ phase: 'Reading sales and inventory', day });
-        await syncDay(day, open);
+        await syncLocDay(day, open, rules);
         clearCache();
         day = addDays(day, 1);
       }
@@ -447,116 +531,202 @@ async function runSync(reason, opts = {}) {
 
 async function getStatus() {
   const state = await getState();
+  const last = state.lastLocDay || null;
   return {
     ...status,
-    lastDay: state.lastDay || null,
+    lastDay: last,
     attrDay: state.attrDay || null,
     dataFrom: DATA_START,
-    dataTo: state.lastDay && state.lastDay >= DATA_START ? state.lastDay : null,
+    dataTo: last && last >= DATA_START ? last : null,
     backfillFrom: OPENING_DAY,
   };
 }
 
-// ── read: per-variant numbers of a period ────────────────────────────────────
+// ── read: per-variant numbers of a period, for chosen locations ─────────────
 const cache = new Map(); // key → { at, data }
 const CACHE_MS = 15 * 60 * 1000;
 function clearCache() { cache.clear(); }
-
-async function salesAgg(from, to) {
-  const r = await pool.query(
-    `SELECT variant_id, SUM(net_sales_cents) AS ns, SUM(cogs_cents) AS cogs, SUM(gp_cents) AS gp, SUM(units) AS units
-       FROM gmroi_sales_daily WHERE day BETWEEN $1::date AND $2::date GROUP BY variant_id`,
-    [from, to]
-  );
-  return r.rows;
+async function cached(key, fn) {
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_MS) return hit.data;
+  const data = await fn();
+  cache.set(key, { at: Date.now(), data });
+  return data;
 }
 
-// Σ over the days of the period of the end-of-day value (cents × days).
-async function valueDays(from, to) {
-  const r = await pool.query(
-    `SELECT variant_id,
-            SUM(value_cents::numeric * ((LEAST(COALESCE(end_day, $2::date), $2::date) - GREATEST(start_day, $1::date)) + 1)) AS vd
-       FROM gmroi_inv_seg
-      WHERE start_day <= $2::date AND (end_day IS NULL OR end_day >= $1::date)
+// locs: null = every location, else an array of location id strings
+// (ONLINE_ID allowed). Stock queries never include Online.
+const locsKey = (locs) => (locs ? [...locs].sort().join(',') : 'all');
+const stockLocs = (locs) => (locs ? locs.filter(l => l !== ONLINE_ID) : null);
+function locSql(locs, param) {
+  return locs ? ` AND location_id = ANY($${param}::bigint[])` : '';
+}
+
+// Per variant: ns, cogs, gp, units (sales, cents) · vd (Σ end-of-day value ×
+// days, cents) · endVal, endUnits (on the last day).
+async function computeSet(from, to, locs) {
+  return cached(`set|${from}|${to}|${locsKey(locs)}`, async () => {
+    const sl = stockLocs(locs);
+    const noStock = sl && !sl.length;
+    const [s, vd, end] = await Promise.all([
+      pool.query(
+        `SELECT variant_id, SUM(net_sales_cents) AS ns, SUM(cogs_cents) AS cogs, SUM(gp_cents) AS gp, SUM(units) AS units
+           FROM gmroi_sales_loc_daily WHERE day BETWEEN $1::date AND $2::date${locSql(locs, 3)} GROUP BY variant_id`,
+        locs ? [from, to, locs] : [from, to]
+      ),
+      noStock ? { rows: [] } : pool.query(
+        `SELECT variant_id,
+                SUM(value_cents::numeric * ((LEAST(COALESCE(end_day, $2::date), $2::date) - GREATEST(start_day, $1::date)) + 1)) AS vd
+           FROM gmroi_inv_loc_seg
+          WHERE start_day <= $2::date AND (end_day IS NULL OR end_day >= $1::date)${locSql(sl, 3)}
+          GROUP BY variant_id`,
+        sl ? [from, to, sl] : [from, to]
+      ),
+      noStock ? { rows: [] } : endingAt(to, sl),
+    ]);
+    const variants = new Map();
+    const get = (id) => {
+      const k = String(id);
+      let v = variants.get(k);
+      if (!v) { v = { ns: 0, cogs: 0, gp: 0, units: 0, vd: 0, endUnits: 0, endVal: 0 }; variants.set(k, v); }
+      return v;
+    };
+    for (const x of s.rows) { const v = get(x.variant_id); v.ns = Number(x.ns); v.cogs = Number(x.cogs); v.gp = Number(x.gp); v.units = Number(x.units); }
+    for (const x of vd.rows) get(x.variant_id).vd = Number(x.vd);
+    for (const x of end.rows) { const v = get(x.variant_id); v.endUnits = Number(x.units); v.endVal = Number(x.value_cents); }
+    return { from, to, days: daysBetween(from, to), variants, noStock: !!noStock };
+  });
+}
+
+function endingAt(day, sl) {
+  return pool.query(
+    `SELECT variant_id, SUM(units) AS units, SUM(value_cents) AS value_cents FROM gmroi_inv_loc_seg
+      WHERE start_day <= $1::date AND (end_day IS NULL OR end_day >= $1::date)${locSql(sl, 2)}
       GROUP BY variant_id`,
-    [from, to]
+    sl ? [day, sl] : [day]
   );
-  return r.rows;
-}
-
-async function endingAt(day) {
-  const r = await pool.query(
-    `SELECT variant_id, units, value_cents FROM gmroi_inv_seg
-      WHERE start_day <= $1::date AND (end_day IS NULL OR end_day >= $1::date)`,
-    [day]
-  );
-  return r.rows;
 }
 
 // Grouping attributes as of `day`: the latest row on or before it, else the
 // first row there is (variants first seen after `day`).
 async function attrsAt(day) {
-  const r = await pool.query(
-    `SELECT DISTINCT ON (variant_id) variant_id, product_type, vendor, supplier, discontinued
-       FROM gmroi_attr_seg
-      ORDER BY variant_id, (start_day <= $1::date) DESC,
-               CASE WHEN start_day <= $1::date THEN start_day END DESC NULLS LAST, start_day ASC`,
-    [day]
-  );
-  const m = new Map();
-  for (const x of r.rows) m.set(String(x.variant_id), x);
-  return m;
+  return cached(`attrs|${day}`, async () => {
+    const r = await pool.query(
+      `SELECT DISTINCT ON (variant_id) variant_id, product_type, vendor, supplier, discontinued
+         FROM gmroi_attr_seg
+        ORDER BY variant_id, (start_day <= $1::date) DESC,
+                 CASE WHEN start_day <= $1::date THEN start_day END DESC NULLS LAST, start_day ASC`,
+      [day]
+    );
+    const m = new Map();
+    for (const x of r.rows) m.set(String(x.variant_id), x);
+    return m;
+  });
 }
 
-// → { from, to, days, prevFrom, prevTo, prevDays, variants: Map id → v }
-//   v = { ns, cogs, gp, units, vd, endUnits, endVal, prevGp, prevVd, type, vendor, supplier, dc }  (cents)
-async function computePeriod(from, to) {
-  const key = `${from}|${to}`;
-  const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < CACHE_MS) return hit.data;
-
-  const days = daysBetween(from, to);
-  const prevTo = addDays(from, -1);
-  const prevFrom = addDays(from, -days);
-  const hasPrev = prevFrom >= DATA_START;
-
-  const [s, vd, end, attrs, ps, pvd] = await Promise.all([
-    salesAgg(from, to), valueDays(from, to), endingAt(to), attrsAt(to),
-    hasPrev ? salesAgg(prevFrom, prevTo) : Promise.resolve([]),
-    hasPrev ? valueDays(prevFrom, prevTo) : Promise.resolve([]),
-  ]);
-
-  const variants = new Map();
-  const get = (id) => {
-    const k = String(id);
-    let v = variants.get(k);
-    if (!v) {
-      v = { ns: 0, cogs: 0, gp: 0, units: 0, vd: 0, endUnits: 0, endVal: 0, prevGp: 0, prevVd: 0 };
-      variants.set(k, v);
-    }
-    return v;
-  };
-  for (const x of s) { const v = get(x.variant_id); v.ns = Number(x.ns); v.cogs = Number(x.cogs); v.gp = Number(x.gp); v.units = Number(x.units); }
-  for (const x of vd) get(x.variant_id).vd = Number(x.vd);
-  for (const x of end) { const v = get(x.variant_id); v.endUnits = Number(x.units); v.endVal = Number(x.value_cents); }
-  for (const x of ps) get(x.variant_id).prevGp = Number(x.gp);
-  for (const x of pvd) get(x.variant_id).prevVd = Number(x.vd);
-  for (const [id, v] of variants) {
-    const a = attrs.get(id);
-    v.type = a ? a.product_type : null;
-    v.vendor = a ? a.vendor : null;
-    v.supplier = a ? a.supplier : null;
-    v.dc = !!(a && a.discontinued);
+// In-stock share of the period per variant (buyer 2026-12-08): the share of
+// days on which EVERY chosen store that carries the item had stock (out of
+// stock at any one of them = an out-of-stock day). A store carries the item
+// in the period when it had stock on some day of it or sold it there.
+// Online is not a store. → Map id → fraction (null when no store carries it).
+async function inStockShares(from, to, locs, ids) {
+  const sl = stockLocs(locs);
+  const out = new Map();
+  if (!ids.length || (sl && !sl.length)) return out;
+  const key = `instock|${from}|${to}|${locsKey(locs)}`;
+  let store = cache.get(key);
+  if (!store || Date.now() - store.at >= CACHE_MS) { store = { at: Date.now(), data: new Map() }; cache.set(key, store); }
+  const missing = ids.filter(id => !store.data.has(id));
+  if (missing.length) {
+    const days = daysBetween(from, to);
+    const params = sl ? [from, to, missing, sl] : [from, to, missing];
+    const lf = sl ? ' AND location_id = ANY($4::bigint[])' : ' AND location_id <> 0';
+    const r = await pool.query(
+      `WITH seg AS (
+         SELECT variant_id, location_id, GREATEST(start_day, $1::date) AS s, LEAST(COALESCE(end_day, $2::date), $2::date) AS e
+           FROM gmroi_inv_loc_seg
+          WHERE units > 0 AND start_day <= $2::date AND (end_day IS NULL OR end_day >= $1::date)
+            AND variant_id = ANY($3::bigint[])${lf}
+       ), carry AS (
+         SELECT DISTINCT variant_id, location_id FROM seg
+         UNION
+         SELECT DISTINCT variant_id, location_id FROM gmroi_sales_loc_daily
+          WHERE day BETWEEN $1::date AND $2::date AND units > 0 AND variant_id = ANY($3::bigint[])${lf}
+       ), ncarry AS (
+         SELECT variant_id, COUNT(*) AS n FROM carry GROUP BY variant_id
+       ), ev AS (
+         SELECT variant_id, s AS d, 1 AS delta FROM seg
+         UNION ALL
+         SELECT variant_id, e + 1 AS d, -1 AS delta FROM seg
+       ), agg AS (
+         SELECT variant_id, d, SUM(delta) AS delta FROM ev GROUP BY variant_id, d
+       ), run AS (
+         SELECT variant_id, d,
+                SUM(delta) OVER (PARTITION BY variant_id ORDER BY d) AS cnt,
+                LEAD(d) OVER (PARTITION BY variant_id ORDER BY d) AS nd
+           FROM agg
+       )
+       SELECT n.variant_id, n.n,
+              COALESCE(SUM(CASE WHEN r.cnt = n.n AND r.nd IS NOT NULL THEN r.nd - r.d ELSE 0 END), 0) AS days_in
+         FROM ncarry n LEFT JOIN run r ON r.variant_id = n.variant_id
+        GROUP BY n.variant_id, n.n`,
+      params
+    );
+    const got = new Map(r.rows.map(x => [String(x.variant_id), Number(x.days_in) / days]));
+    for (const id of missing) store.data.set(id, got.has(id) ? got.get(id) : null);
   }
+  for (const id of ids) out.set(id, store.data.get(id));
+  return out;
+}
 
-  const data = { from, to, days, prevFrom: hasPrev ? prevFrom : null, prevTo: hasPrev ? prevTo : null, prevDays: hasPrev ? days : null, variants };
-  cache.set(key, { at: Date.now(), data });
-  return data;
+// Dusty stock (buyer 2026-12-08): ALWAYS as of the last synced day ("today"),
+// whatever period is chosen. Per variant at the chosen locations: value of
+// the stock on hand, and dusty = no units sold in the last 180 days (at the
+// chosen locations, Online counted when chosen) AND first stocked (at the
+// chosen stores, in our data since 2026-02-28) more than 180 days ago — new
+// items are never dusty. → { asOf, variants: Map id → { val, dusty } }
+const DUSTY_DAYS = 180;
+async function dustySet(dataTo, locs) {
+  return cached(`dusty|${dataTo}|${locsKey(locs)}`, async () => {
+    const sl = stockLocs(locs);
+    const variants = new Map();
+    if (sl && !sl.length) return { asOf: dataTo, variants };
+    const since = addDays(dataTo, -(DUSTY_DAYS - 1));
+    const firstOk = addDays(dataTo, -DUSTY_DAYS);
+    const end = await endingAt(dataTo, sl);
+    for (const x of end.rows) {
+      const val = Number(x.value_cents);
+      if (val > 0) variants.set(String(x.variant_id), { val, dusty: false });
+    }
+    const ids = [...variants.keys()];
+    if (!ids.length) return { asOf: dataTo, variants };
+    const [sold, first] = await Promise.all([
+      pool.query(
+        `SELECT DISTINCT variant_id FROM gmroi_sales_loc_daily
+          WHERE day BETWEEN $1::date AND $2::date AND units > 0 AND variant_id = ANY($3::bigint[])${locSql(locs, 4)}`,
+        locs ? [since, dataTo, ids, locs] : [since, dataTo, ids]
+      ),
+      pool.query(
+        `SELECT variant_id, MIN(start_day) AS first_day FROM gmroi_inv_loc_seg
+          WHERE units > 0 AND variant_id = ANY($1::bigint[])${locSql(sl, 2)}
+          GROUP BY variant_id`,
+        sl ? [ids, sl] : [ids]
+      ),
+    ]);
+    const soldSet = new Set(sold.rows.map(x => String(x.variant_id)));
+    for (const x of first.rows) {
+      const id = String(x.variant_id);
+      const fd = x.first_day instanceof Date ? x.first_day.toISOString().slice(0, 10) : String(x.first_day).slice(0, 10);
+      const v = variants.get(id);
+      if (v && !soldSet.has(id) && fd <= firstOk) v.dusty = true;
+    }
+    return { asOf: dataTo, variants };
+  });
 }
 
 // ── grouping ─────────────────────────────────────────────────────────────────
-// Departments = user groups except the excluded one; the excluded group's
-// types are left out entirely; types in no group → "Unassigned".
+// User groups: the excluded one's types are left out entirely; the others
+// only give the colour thresholds of their types.
 async function departmentContext() {
   const groups = await loadGroups();
   const settings = await getSettings(groups);
@@ -574,218 +744,269 @@ async function departmentContext() {
   return { groups, settings, departments, excludedTypes, typeToDept };
 }
 
-function emptyAgg() {
-  return { ns: 0, cogs: 0, gp: 0, units: 0, vd: 0, endUnits: 0, endVal: 0, dcEnd: 0, prevGp: 0, prevVd: 0, skuCount: 0 };
-}
-function addTo(a, v) {
-  a.ns += v.ns; a.cogs += v.cogs; a.gp += v.gp; a.units += v.units; a.vd += v.vd;
-  a.endUnits += v.endUnits; a.endVal += v.endVal; if (v.dc) a.dcEnd += v.endVal;
-  a.prevGp += v.prevGp; a.prevVd += v.prevVd; a.skuCount += 1;
-}
-
-const r2 = (x) => (x === null || x === undefined || !Number.isFinite(x) ? null : Math.round(x * 100) / 100);
-const r4 = (x) => (x === null || x === undefined || !Number.isFinite(x) ? null : Math.round(x * 10000) / 10000);
-
-// Money in dollars. GMROI annualised; gmroiRaw = for the period itself.
-function finalize(a, p, parent) {
-  const avgInv = a.vd / p.days / 100;
-  const gp = a.gp / 100;
-  const gmroiRaw = avgInv > 0 ? gp / avgInv : null;
-  const gmroi = gmroiRaw === null ? null : gmroiRaw * 365 / p.days;
-  let prevGmroi = null;
-  if (p.prevDays) {
-    const prevAvg = a.prevVd / p.prevDays / 100;
-    prevGmroi = prevAvg > 0 ? (a.prevGp / 100) / prevAvg * 365 / p.prevDays : null;
-  }
-  const out = {
-    netSales: r2(a.ns / 100),
-    grossProfit: r2(gp),
-    gmPct: a.ns ? r4(a.gp / a.ns) : null,
-    avgInv: r2(avgInv),
-    endInv: r2(a.endVal / 100),
-    endUnits: a.endUnits,
-    gmroi: r4(gmroi),
-    gmroiRaw: r4(gmroiRaw),
-    prevGmroi: r4(prevGmroi),
-    gmroiChange: gmroi !== null && prevGmroi !== null ? r4(gmroi - prevGmroi) : null,
-    units: a.units,
-    daysOfInv: a.cogs > 0 ? Math.round(a.endVal / (a.cogs / p.days)) : null,
-    dcShare: a.endVal > 0 ? r4(a.dcEnd / a.endVal) : null,
-    skuCount: a.skuCount,
-    invShare: null,
-    gpShare: null,
-  };
-  if (parent) {
-    out.invShare = parent.vd > 0 ? r4(a.vd / parent.vd) : null;
-    out.gpShare = parent.gp > 0 ? r4(a.gp / parent.gp) : null;
-  }
-  return out;
-}
-
-// filters: { vendors: [], types: [], suppliers: [], dc: 'all'|'only'|'exclude', depts: [] (summary only; empty = all) }
-// (2026-12-07, Hera: the page filters Department → Type → Supplier instead
-// of Vendor; the vendors filter is still accepted here but the page no longer
-// sends it.) types / suppliers are lower-case; empty = no limit.
-// NO_TYPE stands for a SKU without a product type.
 const NO_TYPE = '__none__';
-function passes(v, f) {
-  if (f.dc === 'only' && !v.dc) return false;
-  if (f.dc === 'exclude' && v.dc) return false;
-  if (f.vendors && f.vendors.length && !f.vendors.includes(v.vendor || '')) return false;
-  if (f.types && f.types.length && !f.types.includes(lc(v.type) || NO_TYPE)) return false;
-  if (f.suppliers && f.suppliers.length && !f.suppliers.includes(lc(supplierKey(v)))) return false;
-  return true;
-}
-
-function deptKeyOf(v, ctx) {
-  const t = lc(v.type);
-  if (t && ctx.excludedTypes.has(t)) return null;
-  return (t && ctx.typeToDept.get(t)) || UNASSIGNED.key;
-}
-
 const supplierKey = (v) => v.supplier || UNKNOWN_SUPPLIER;
-
-// Level 1 = product type (2026-12-07 rev. 3, Hera: no Department level —
-// Type → Supplier → SKU). typeKey = lower-case type, NO_TYPE when empty.
-// groupId = the user group (department) the type belongs to, for colours.
 const typeKeyOf = (v) => lc(v.type) || NO_TYPE;
+const isExcluded = (a, ctx) => { const t = lc(a && a.product_type); return !!t && ctx.excludedTypes.has(t); };
 function typeGroupId(typeKey, ctx) {
   const dk = ctx.typeToDept.get(typeKey);
   const d = dk ? ctx.departments.find(x => x.key === dk) : null;
   return d ? d.id : null;
 }
 
-async function summary(from, to, filters) {
-  const p = await computePeriod(from, to);
-  const ctx = await departmentContext();
-  const total = emptyAgg();
-  const types = new Map(); // typeKey → { name, agg, sup: Map }
-  for (const v of p.variants.values()) {
-    const dk = deptKeyOf(v, ctx);
-    if (!dk || !passes(v, filters)) continue;
-    if (filters.depts && filters.depts.length && !filters.depts.includes(dk)) continue;
-    if (!v.vd && !v.ns && !v.gp && !v.endVal && !v.units) continue;
-    addTo(total, v);
-    const tk = typeKeyOf(v);
-    if (!types.has(tk)) types.set(tk, { name: v.type ? String(v.type).trim() : '(No type)', agg: emptyAgg(), sup: new Map() });
-    const t = types.get(tk);
-    addTo(t.agg, v);
-    // suppliers group without case ("EBD GROUP INC" = "ebd group inc"); the
-    // first spelling seen is shown
-    const sk = lc(supplierKey(v));
-    if (!t.sup.has(sk)) t.sup.set(sk, { name: supplierKey(v), agg: emptyAgg() });
-    addTo(t.sup.get(sk).agg, v);
+// filters: { types: [], suppliers: [] (lower-case; empty = no limit),
+//            dc: 'all' | 'only' | 'exclude', vendors: [] (old, unused by the page) }
+function passes(a, f) {
+  const dc = !!(a && a.discontinued);
+  if (f.dc === 'only' && !dc) return false;
+  if (f.dc === 'exclude' && dc) return false;
+  if (f.vendors && f.vendors.length && !f.vendors.includes((a && a.vendor) || '')) return false;
+  if (f.types && f.types.length && !f.types.includes(lc(a && a.product_type) || NO_TYPE)) return false;
+  if (f.suppliers && f.suppliers.length && !f.suppliers.includes(lc((a && a.supplier) || UNKNOWN_SUPPLIER))) return false;
+  return true;
+}
+
+const r2 = (x) => (x === null || x === undefined || !Number.isFinite(x) ? null : Math.round(x * 100) / 100);
+const r4 = (x) => (x === null || x === undefined || !Number.isFinite(x) ? null : Math.round(x * 10000) / 10000);
+
+function emptyAgg() {
+  return { ns: 0, cogs: 0, gp: 0, units: 0, vd: 0, endVal: 0, dcEnd: 0, todayVal: 0, dustyVal: 0, ids: [] };
+}
+function addTo(a, v, dc, dz) {
+  if (v) {
+    a.ns += v.ns; a.cogs += v.cogs; a.gp += v.gp; a.units += v.units; a.vd += v.vd;
+    a.endVal += v.endVal; if (dc) a.dcEnd += v.endVal;
   }
-  const out = [];
-  for (const [key, t] of types) {
-    out.push({
-      key,
-      groupId: typeGroupId(key, ctx),
-      name: t.name,
-      ...finalize(t.agg, p, total),
-      suppliers: [...t.sup.entries()].map(([sk, x]) => ({
-        key: `${key}|${sk}`, name: x.name, unknown: x.name === UNKNOWN_SUPPLIER, ...finalize(x.agg, p, t.agg),
-      })),
-    });
-  }
+  if (dz) { a.todayVal += dz.val; if (dz.dusty) a.dustyVal += dz.val; }
+}
+
+// The metrics: [current, compare, change].
+//   pct metrics (fractions): change = current − compare (shown as points)
+//   others: change = (current − compare) ÷ |compare| (shown as %)
+// Definitions:
+//   netSales, grossProfit ($) · grossMargin = GP ÷ net sales
+//   avgInventory = Σ daily end-of-day stock at cost ÷ days
+//   gmroi = GP ÷ avgInventory × 365 ÷ days
+//   inStock = average in-stock share of the row's top 20 % SKUs by units sold
+//             (SKU row: its own share)
+//   turnDays = avgInventory ÷ (COGS ÷ days)  (= 365 ÷ annualised turns)
+//   dusty = dusty stock value ÷ stock value, as of the last synced day (no compare)
+//   dcType = DC end stock ÷ the row's end stock
+//   dcAll = DC end stock ÷ ALL DC end stock (every type, chosen locations)
+const PCT_METRICS = ['grossMargin', 'inStock', 'dusty', 'dcType', 'dcAll'];
+function metricValues(a, days, allDc, inStock) {
+  const avg = a.vd / days;
   return {
-    from: p.from, to: p.to, days: p.days, prevFrom: p.prevFrom, prevTo: p.prevTo,
-    total: finalize(total, p, null),
-    types: out,
+    netSales: a.ns / 100,
+    grossProfit: a.gp / 100,
+    grossMargin: a.ns ? a.gp / a.ns : null,
+    avgInventory: avg / 100,
+    gmroi: avg > 0 ? (a.gp / avg) * 365 / days : null,
+    inStock: inStock === undefined ? null : inStock,
+    turnDays: a.cogs > 0 ? a.vd / a.cogs : null,
+    dcType: a.endVal > 0 ? a.dcEnd / a.endVal : null,
+    dcAll: allDc > 0 ? a.dcEnd / allDc : null,
+  };
+}
+function buildMetrics(cur, cmp, dusty) {
+  const out = {};
+  for (const k of Object.keys(cur)) {
+    const c = cur[k];
+    const p = cmp ? cmp[k] : null;
+    let d = null;
+    if (c !== null && p !== null && p !== undefined) {
+      if (PCT_METRICS.includes(k)) d = c - p;
+      else if (p !== 0) d = (c - p) / Math.abs(p);
+    }
+    const money = ['netSales', 'grossProfit', 'avgInventory'].includes(k);
+    out[k] = [money ? r2(c) : r4(c), p === null || p === undefined ? null : (money ? r2(p) : r4(p)), r4(d)];
+  }
+  out.dusty = [dusty === null || dusty === undefined ? null : r4(dusty), null, null];
+  return out;
+}
+
+// average of the top 20 % (by units) of `members` = [{ id, units }]
+function topIds(members) {
+  const k = Math.ceil(members.length * 0.2);
+  return members.filter(m => m.units > 0).sort((x, y) => y.units - x.units).slice(0, k).map(m => m.id);
+}
+function avgShare(ids, shares) {
+  let n = 0; let s = 0;
+  for (const id of ids) { const v = shares.get(id); if (v !== null && v !== undefined) { n++; s += v; } }
+  return n ? s / n : null;
+}
+
+// Everything one view needs: current + compare sets, attributes as of the
+// current period's last day (rows stay the same for both periods), dusty.
+async function viewData(q) {
+  const ctx = await departmentContext();
+  const st = await getStatus();
+  const [cur, cmp, attrs, dz] = await Promise.all([
+    computeSet(q.from, q.to, q.locs),
+    q.cfrom ? computeSet(q.cfrom, q.cto, q.locs) : Promise.resolve(null),
+    attrsAt(q.to),
+    dustySet(st.dataTo, q.locs),
+  ]);
+  // every variant seen anywhere, minus the excluded group's types
+  const ids = new Set([...cur.variants.keys(), ...(cmp ? cmp.variants.keys() : []), ...dz.variants.keys()]);
+  const all = [];
+  let allDcCur = 0; let allDcCmp = 0;
+  for (const id of ids) {
+    const a = attrs.get(id) || null;
+    if (isExcluded(a, ctx)) continue;
+    const c = cur.variants.get(id) || null;
+    const p = cmp ? cmp.variants.get(id) || null : null;
+    const z = dz.variants.get(id) || null;
+    const dc = !!(a && a.discontinued);
+    if (dc) { allDcCur += c ? c.endVal : 0; allDcCmp += p ? p.endVal : 0; }
+    const active = (c && (c.vd || c.ns || c.gp || c.endVal || c.units)) || (p && (p.vd || p.ns || p.gp || p.endVal || p.units)) || z;
+    if (!active) continue;
+    all.push({ id, a, c, p, z, dc });
+  }
+  return { ctx, cur, cmp, dz, all, allDcCur, allDcCmp };
+}
+
+// A row = a set of variants. Builds the metrics incl. in-stock.
+async function rowsWithMetrics(vd, groups, q) {
+  // in-stock: top 20 % per row, for both periods (the SKU row uses itself)
+  const needCur = new Set(); const needCmp = new Set();
+  for (const g of groups) {
+    g.topCur = g.single ? [g.members[0].id] : topIds(g.members.map(m => ({ id: m.id, units: m.c ? m.c.units : 0 })));
+    g.topCmp = !vd.cmp ? [] : g.single ? [g.members[0].id] : topIds(g.members.map(m => ({ id: m.id, units: m.p ? m.p.units : 0 })));
+    g.topCur.forEach(id => needCur.add(id)); g.topCmp.forEach(id => needCmp.add(id));
+  }
+  const [sharesCur, sharesCmp] = await Promise.all([
+    inStockShares(q.from, q.to, q.locs, [...needCur]),
+    vd.cmp ? inStockShares(q.cfrom, q.cto, q.locs, [...needCmp]) : Promise.resolve(new Map()),
+  ]);
+  for (const g of groups) {
+    const aCur = emptyAgg(); const aCmp = emptyAgg();
+    for (const m of g.members) { addTo(aCur, m.c, m.dc, m.z); addTo(aCmp, m.p, m.dc, null); }
+    const curVals = metricValues(aCur, vd.cur.days, vd.allDcCur, avgShare(g.topCur, sharesCur));
+    const cmpVals = vd.cmp ? metricValues(aCmp, vd.cmp.days, vd.allDcCmp, avgShare(g.topCmp, sharesCmp)) : null;
+    if (vd.cur.noStock) { for (const k of ['avgInventory', 'gmroi', 'inStock', 'turnDays', 'dcType', 'dcAll']) { curVals[k] = null; if (cmpVals) cmpVals[k] = null; } }
+    let dusty = aCur.todayVal > 0 ? aCur.dustyVal / aCur.todayVal : null;
+    if (g.single) dusty = g.members[0].z ? (g.members[0].z.dusty ? 1 : 0) : null;
+    g.metrics = buildMetrics(curVals, cmpVals, dusty);
+    g.gmroiRaw = curVals.gmroi === null ? null : r4(curVals.gmroi * vd.cur.days / 365);
+    g.skuCount = g.members.length;
+  }
+  return groups;
+}
+
+function periodInfo(vd, q) {
+  return {
+    from: q.from, to: q.to, days: vd.cur.days,
+    cfrom: vd.cmp ? q.cfrom : null, cto: vd.cmp ? q.cto : null,
+    dustyAsOf: vd.dz.asOf,
   };
 }
 
-async function skus(from, to, typeKey, supplierName, filters, minAvgInv) {
-  const p = await computePeriod(from, to);
-  const ctx = await departmentContext();
-  const parent = emptyAgg();
-  const list = [];
-  for (const [id, v] of p.variants) {
-    if (!deptKeyOf(v, ctx) || typeKeyOf(v) !== typeKey || lc(supplierKey(v)) !== lc(supplierName) || !passes(v, filters)) continue;
-    if (!v.vd && !v.ns && !v.gp && !v.endVal && !v.units) continue;
-    addTo(parent, v);
-    list.push([id, v]);
+// q = { from, to, cfrom, cto, locs, filters }
+async function summary(q) {
+  const vd = await viewData(q);
+  const members = vd.all.filter(m => passes(m.a, q.filters));
+  const total = { key: 'total', name: 'Total', members };
+  const types = new Map();
+  for (const m of members) {
+    const tk = typeKeyOf({ type: m.a && m.a.product_type });
+    if (!types.has(tk)) types.set(tk, { key: tk, name: m.a && m.a.product_type ? String(m.a.product_type).trim() : '(No type)', members: [], sup: new Map() });
+    const t = types.get(tk);
+    t.members.push(m);
+    const sName = (m.a && m.a.supplier) || UNKNOWN_SUPPLIER;
+    const sk = lc(sName);
+    if (!t.sup.has(sk)) t.sup.set(sk, { key: `${tk}|${sk}`, name: sName, unknown: sName === UNKNOWN_SUPPLIER, members: [] });
+    t.sup.get(sk).members.push(m);
   }
-  const ids = list.map(([id]) => id);
-  const info = new Map();
-  if (ids.length) {
-    const r = await pool.query(
-      `SELECT variant_id, product_id, sku, barcode, custom_name, product_title, variant_title, product_status, supplier_conflict
-         FROM gmroi_variants WHERE variant_id = ANY($1::bigint[])`,
-      [ids]
-    );
-    for (const x of r.rows) info.set(String(x.variant_id), x);
-  }
-  const out = [];
-  for (const [id, v] of list) {
-    const one = emptyAgg();
-    addTo(one, v);
-    const f = finalize(one, p, parent);
-    if (minAvgInv && (f.avgInv || 0) < minAvgInv) continue;
-    const i = info.get(id) || {};
-    const title = i.variant_title && i.variant_title !== 'Default Title' ? `${i.product_title || ''} - ${i.variant_title}` : i.product_title;
-    out.push({
-      key: `v${id}`, variantId: id, productId: i.product_id ? String(i.product_id) : null,
-      name: i.custom_name || title || `Variant ${id}`,
-      barcode: i.barcode || null, sku: i.sku || null, vendor: v.vendor, type: v.type,
-      discontinued: v.dc, status: i.product_status || null, supplierConflict: i.supplier_conflict || null,
-      ...f,
-    });
-  }
-  return { from: p.from, to: p.to, days: p.days, rows: out };
+  const groups = [total];
+  for (const t of types.values()) { groups.push(t); for (const s of t.sup.values()) groups.push(s); }
+  await rowsWithMetrics(vd, groups, q);
+  const strip = (g) => ({ key: g.key, name: g.name, unknown: g.unknown, metrics: g.metrics, gmroiRaw: g.gmroiRaw, skuCount: g.skuCount });
+  return {
+    ...periodInfo(vd, q),
+    total: strip(total),
+    types: [...types.values()].map(t => ({
+      ...strip(t), groupId: typeGroupId(t.key, vd.ctx),
+      suppliers: [...t.sup.values()].map(strip),
+    })),
+  };
 }
 
-// Find SKUs by barcode / SKU / name (2026-12-07, Hera: "how do I see one
-// SKU's GMROI?"). Searches every type (only the excluded group's types are
-// left out) and ignores the page filters except the period. Shares are
-// against the SKU's own supplier row in its type. Max 50 results.
-async function search(from, to, q) {
-  const term = String(q || '').trim();
+async function variantInfo(ids) {
+  const info = new Map();
+  if (!ids.length) return info;
+  const r = await pool.query(
+    `SELECT variant_id, product_id, sku, barcode, custom_name, product_title, variant_title, product_status, supplier_conflict
+       FROM gmroi_variants WHERE variant_id = ANY($1::bigint[])`,
+    [ids]
+  );
+  for (const x of r.rows) info.set(String(x.variant_id), x);
+  return info;
+}
+
+function skuRow(m, g, i, ctx, extra) {
+  const title = i.variant_title && i.variant_title !== 'Default Title' ? `${i.product_title || ''} - ${i.variant_title}` : i.product_title;
+  const tk = typeKeyOf({ type: m.a && m.a.product_type });
+  return {
+    key: `v${m.id}`, variantId: m.id, productId: i.product_id ? String(i.product_id) : null,
+    name: i.custom_name || title || `Variant ${m.id}`,
+    barcode: i.barcode || null, sku: i.sku || null, type: m.a ? m.a.product_type : null,
+    discontinued: m.dc, status: i.product_status || null, supplierConflict: i.supplier_conflict || null,
+    dusty: m.z ? m.z.dusty : null,
+    typeKey: tk, typeName: m.a && m.a.product_type ? String(m.a.product_type).trim() : '(No type)', groupId: typeGroupId(tk, ctx),
+    supplier: (m.a && m.a.supplier) || UNKNOWN_SUPPLIER,
+    metrics: g.metrics, gmroiRaw: g.gmroiRaw,
+    ...extra,
+  };
+}
+
+async function skus(q, typeKey, supplierName, minAvgInv) {
+  const vd = await viewData(q);
+  const members = vd.all.filter(m => passes(m.a, q.filters)
+    && typeKeyOf({ type: m.a && m.a.product_type }) === typeKey
+    && lc((m.a && m.a.supplier) || UNKNOWN_SUPPLIER) === lc(supplierName));
+  const groups = members.map(m => ({ single: true, members: [m] }));
+  await rowsWithMetrics(vd, groups, q);
+  const info = await variantInfo(members.map(m => m.id));
+  const rows = [];
+  groups.forEach((g, n) => {
+    const m = members[n];
+    if (minAvgInv && (g.metrics.avgInventory[0] || 0) < minAvgInv) return;
+    rows.push(skuRow(m, g, info.get(m.id) || {}, vd.ctx));
+  });
+  return { ...periodInfo(vd, q), rows };
+}
+
+// Find SKUs by barcode / SKU / name. Searches every type (only the excluded
+// group's types are left out) and ignores the page filters except the
+// period, compare and locations. Max 50 results.
+async function search(q, text) {
+  const term = String(text || '').trim();
   if (!term) return { rows: [] };
   const like = `%${term.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
   const r = await pool.query(
-    `SELECT variant_id, product_id, sku, barcode, custom_name, product_title, variant_title, product_status, supplier_conflict
-       FROM gmroi_variants
+    `SELECT variant_id FROM gmroi_variants
       WHERE barcode ILIKE $1 OR sku ILIKE $1 OR custom_name ILIKE $1 OR product_title ILIKE $1
       ORDER BY (barcode = $2 OR sku = $2) DESC, custom_name NULLS LAST
       LIMIT 200`,
     [like, term]
   );
-  const p = await computePeriod(from, to);
-  const ctx = await departmentContext();
-  const hits = [];
-  for (const i of r.rows) {
-    const id = String(i.variant_id);
-    const v = p.variants.get(id);
-    if (!v) continue;
-    const dk = deptKeyOf(v, ctx);
-    if (!dk) continue;
-    hits.push({ id, v, i, tk: typeKeyOf(v) });
-    if (hits.length >= 50) break;
+  const vd = await viewData(q);
+  const byId = new Map(vd.all.map(m => [m.id, m]));
+  const members = [];
+  for (const x of r.rows) {
+    const m = byId.get(String(x.variant_id));
+    if (m) members.push(m);
+    if (members.length >= 50) break;
   }
-  // supplier rows of the hits, inside their type (for the shares)
-  const parents = new Map();
-  for (const h of hits) parents.set(`${h.tk}|${lc(supplierKey(h.v))}`, emptyAgg());
-  for (const v of p.variants.values()) {
-    if (!deptKeyOf(v, ctx)) continue;
-    const a = parents.get(`${typeKeyOf(v)}|${lc(supplierKey(v))}`);
-    if (a) addTo(a, v);
-  }
-  const rows = hits.map(({ id, v, i, tk }) => {
-    const one = emptyAgg();
-    addTo(one, v);
-    const title = i.variant_title && i.variant_title !== 'Default Title' ? `${i.product_title || ''} - ${i.variant_title}` : i.product_title;
-    return {
-      key: `s${id}`, variantId: id, productId: i.product_id ? String(i.product_id) : null,
-      name: i.custom_name || title || `Variant ${id}`,
-      barcode: i.barcode || null, sku: i.sku || null, vendor: v.vendor, type: v.type,
-      discontinued: v.dc, status: i.product_status || null,
-      typeKey: tk, typeName: v.type ? String(v.type).trim() : '(No type)', groupId: typeGroupId(tk, ctx),
-      supplier: supplierKey(v), supplierConflict: i.supplier_conflict || null,
-      ...finalize(one, p, parents.get(`${tk}|${lc(supplierKey(v))}`)),
-    };
-  });
-  return { from: p.from, to: p.to, days: p.days, rows, more: r.rows.length >= 200 };
+  const groups = members.map(m => ({ single: true, members: [m] }));
+  await rowsWithMetrics(vd, groups, q);
+  const info = await variantInfo(members.map(m => m.id));
+  return {
+    ...periodInfo(vd, q),
+    rows: groups.map((g, n) => skuRow(members[n], g, info.get(members[n].id) || {}, vd.ctx, { key: `s${members[n].id}` })),
+    more: r.rows.length >= 200,
+  };
 }
 
 // Suppliers for the filter = Purchase Order › Supplier management
@@ -857,11 +1078,9 @@ async function vendors() {
 }
 
 module.exports = {
-  DATA_START, OPENING_DAY, UNKNOWN_SUPPLIER,
+  DATA_START, OPENING_DAY, UNKNOWN_SUPPLIER, NO_TYPE, ONLINE_ID,
   torontoToday, addDays, daysBetween, isIsoDate,
   runSync, getStatus, getSettings, saveSettings, loadGroups, departmentContext,
-  computePeriod, summary, skus, vendors, suppliers, allTypes, supplierConflicts, search, clearCache, NO_TYPE,
+  summary, skus, search, suppliers, allTypes, supplierConflicts, vendors, locations, clearCache,
   SUPPLIER_RULES, _resolveSupplier: resolveSupplier,
-  // for tests
-  _finalize: finalize, _emptyAgg: emptyAgg, _addTo: addTo,
 };

@@ -74,6 +74,8 @@ app.use('/api/store-supply', require('./routes/storeSupply')); // Warehouse › 
 app.use('/api/integration/online-boxes', require('./routes/onlineBoxes').router);
 // Online Supply (2026-11-26, claude/FULFILLER_ONLINE_SUPPLY.md) — same flow as Online Boxes.
 app.use('/api/integration/online-supplies', require('./routes/onlineBoxes').supplyRouter);
+// Online › Dashboard task from Fulfiller (2026-12-08, claude/FULFILLER_ONLINE_TASK.md) — Temp, Urgent; same key check.
+app.use('/api/integration/online-tasks', require('./routes/onlineTasks').integrationRouter);
 app.use('/api/integration', require('./routes/onlineTransfers').integrationRouter);
 app.use('/api/online-transfers', require('./routes/onlineTransfers').adminRouter);
 app.use('/api/manager-history', require('./routes/managerHistory').router);

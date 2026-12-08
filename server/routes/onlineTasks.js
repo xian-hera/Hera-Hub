@@ -30,6 +30,7 @@ function cleanLink(v) {
 const toTask = (r) => ({
   id: r.id, type: r.type, priority: r.type === 'temp' ? r.priority : null,
   name: r.name, link: r.link, description: r.description,
+  source: r.source || null, // 'fulfiller' = sent by Hera Fulfiller (2026-12-08)
   sortOrder: r.sort_order, done: !!r.done, doneAt: r.done ? r.done_at : null, createdAt: r.created_at,
 });
 
@@ -141,6 +142,52 @@ router.get('/history', async (req, res) => {
   }
 });
 
+// ─── Fulfiller → Online › Dashboard (2026-12-08, Hera) ──────────────────────
+// POST /api/integration/online-tasks  (header X-Hub-Integration-Key, same key
+// check as the other Fulfiller calls — onlineTransfers.integrationAuth)
+// body { name (required), link?, description?, reference? }
+// → a Temp task, priority Urgent, at the top of the not-done area, exactly
+// like Add task with Type Temp / Priority Urgent. reference = Fulfiller's own
+// id: sending the same reference again returns the task already made
+// (created: false) instead of adding a second one. Spec:
+// claude/FULFILLER_ONLINE_TASK.md.
+const integrationRouter = express.Router();
+integrationRouter.use((req, res, next) => require('./onlineTransfers').integrationAuth(req, res, next));
+
+const clip = (v, n) => { const s = String(v == null ? '' : v).trim(); return s ? s.slice(0, n) : ''; };
+
+integrationRouter.post('/', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const name = clip(b.name, 200);
+    if (!name) return res.status(400).json({ error: 'name is required', reason: 'bad_request' });
+    const link = cleanLink(b.link);
+    if (String(b.link || '').trim() && !link) return res.status(400).json({ error: 'link is not a valid web address', reason: 'bad_link' });
+    const description = clip(b.description, 4000) || null;
+    const ref = clip(b.reference, 200) || null;
+    if (ref) {
+      const ex = await pool.query(`SELECT *, FALSE AS done FROM online_tasks WHERE source = 'fulfiller' AND source_ref = $1`, [ref]);
+      if (ex.rows[0]) return res.json({ created: false, task: toTask(ex.rows[0]) });
+    }
+    const r = await pool.query(`
+      INSERT INTO online_tasks (type, priority, name, link, description, sort_order, source, source_ref)
+      VALUES ('temp', 'urgent', $1, $2, $3, (SELECT COALESCE(MIN(sort_order), 1) - 1 FROM online_tasks), 'fulfiller', $4)
+      ON CONFLICT (source, source_ref) WHERE source_ref IS NOT NULL DO NOTHING
+      RETURNING *, FALSE AS done`,
+    [name, link, description, ref]);
+    if (!r.rows[0]) {
+      // the same reference arrived twice at the same moment
+      const ex = await pool.query(`SELECT *, FALSE AS done FROM online_tasks WHERE source = 'fulfiller' AND source_ref = $1`, [ref]);
+      return res.json({ created: false, task: toTask(ex.rows[0]) });
+    }
+    res.status(201).json({ created: true, task: toTask(r.rows[0]) });
+  } catch (e) {
+    console.error('POST /api/integration/online-tasks error:', e);
+    res.status(500).json({ error: e.message, reason: 'error' });
+  }
+});
+
 module.exports = router;
 module.exports.CYCLE_SQL = CYCLE_SQL;
 module.exports.TZ = TZ;
+module.exports.integrationRouter = integrationRouter;

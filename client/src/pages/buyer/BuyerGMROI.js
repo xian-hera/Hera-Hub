@@ -1,27 +1,26 @@
 // Purchasing › GMROI (2026-12-07, Hera — claude/GMROI_SPEC.md).
 //
-// One table, three levels: Type (product type) → Supplier (resolved main
-// supplier, see the supplier rule in services/gmroi.js) → SKU (loaded when a
-// supplier is opened). Company-wide numbers only. GMROI = gross profit ÷
-// average inventory at cost, annualised. Sorting a column sorts every level's
-// rows among themselves; the Total row stays on top.
-// Server: routes/gmroi.js, services/gmroi.js.
+// One table, three levels: Type (product type) → Supplier (supplier rule,
+// services/gmroi.js) → SKU (loaded when a supplier is opened). The Total row
+// stays on top; sorting a column sorts every level's rows among themselves
+// (by the current period's value). Server: routes/gmroi.js, services/gmroi.js.
 //
-// Filters (2026-12-07 rev. 3, Hera):
-//   Period · Type (every type ticked by default for every user — no
-//   Department filter / level any more) · Supplier (Supplier management's
-//   suppliers carrying one of the ticked types, + "Unknown supplier"; none
-//   ticked = ALL) · Discontinued (ALL / REG / DC) · SKU min. avg. inventory
-//   · Find SKU. Every column header and the min. inventory field explain
-//   themselves on hover. The table is at most 1700 px wide, centred.
-// Icons (2026-12-07, Hera): chevron ⌄ / ⌃ to open / close a row, ↓ / ↑ for
-// the sorted column (descending / ascending), ↑ / ↓ in "vs prev." (green /
-// red as before).
-// Row highlight (2026-12-07, Hera): clicking a row (any level, also in Find
-// SKU) highlights it so the eye keeps the line across the many columns;
-// clicking it again — or another row — moves / clears the highlight.
-// Supplier conflicts: SKUs with 2+ suppliers that no rule fits get a banner
-// here (count) and are listed in Settings.
+// rev. 4 (2026-12-08, buyer feedback):
+//   Columns: Net Sales · Gross Profit · Gross Margin · Average Inventory ·
+//   GMROI · In-Stock Rate · Inventory Turn (days) · Dusty Stock · DC % of
+//   Type · DC % of All. Every cell shows the current period, the compare
+//   period and the change: % change for $ / ratio / days columns, change in
+//   points for % columns. Green = better, red = worse, black = small change
+//   (within ±2 % / ±0.5 pts). Dusty Stock is always "as of the last synced
+//   day", so it has no compare. On SKU rows Dusty Stock is Yes / No.
+//   Filters: Period (Month / Quarter / Year to Date, Custom — never today) ·
+//   Compare (vs Recent, vs Last Year, Custom start; default vs Last Year
+//   once a year of data exists, else vs Recent) · Location (Online = online
+//   sales, no stock of its own) · Type · Supplier · Reg/DC (ALL / REG / DC)
+//   · SKU min. avg. inventory · Find SKU.
+// Kept from earlier revisions: hover help on headers and fields, fixed-width
+// filter boxes, 1700 px max table width, row highlight on click, chevrons,
+// supplier-conflict banner and badge.
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Page, Layout, Card, BlockStack, InlineStack, Text, Select, TextField, Banner, Button, Tooltip,
@@ -44,76 +43,124 @@ function addDays(iso, n) {
   t.setUTCDate(t.getUTCDate() + n);
   return t.toISOString().slice(0, 10);
 }
+const daysBetween = (a, b) => Math.round((Date.parse(`${b}T12:00:00Z`) - Date.parse(`${a}T12:00:00Z`)) / 86400000) + 1;
 const maxDate = (a, b) => (a > b ? a : b);
+const minDate = (a, b) => (a < b ? a : b);
+const torontoToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Toronto', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+function minusYear(iso) {
+  const [y, m, d] = iso.split('-').map(Number);
+  const dd = m === 2 && d === 29 ? 28 : d;
+  return `${y - 1}-${String(m).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
+}
+const fmtDay = (iso) => {
+  if (!iso) return '';
+  const [y, m, d] = iso.split('-').map(Number);
+  return `${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][m - 1]} ${d}, ${y}`;
+};
 
-const PRESETS = [
-  { label: 'Last 7 days', value: '7' },
-  { label: 'Last 28 days', value: '28' },
-  { label: 'Last 90 days', value: '90' },
-  { label: 'Month to date', value: 'mtd' },
+const PERIODS = [
+  { label: 'Month to Date', value: 'mtd' },
+  { label: 'Quarter to Date', value: 'qtd' },
+  { label: 'Year to Date', value: 'ytd' },
+  { label: 'Custom', value: 'custom' },
+];
+const COMPARES = [
+  { label: 'vs Recent', value: 'recent' },
+  { label: 'vs Last Year', value: 'lastyear' },
   { label: 'Custom', value: 'custom' },
 ];
 
+// Period start for MTD / QTD / YTD from TODAY (Toronto); it ends on the last
+// synced day (yesterday). Today itself is never included, so on the 1st of a
+// month (quarter, year) there is nothing yet → { empty: true }.
 function presetRange(preset, dataFrom, dataTo) {
-  if (!dataTo) return null;
-  if (preset === 'mtd') return { from: maxDate(`${dataTo.slice(0, 7)}-01`, dataFrom), to: dataTo };
-  const n = parseInt(preset, 10);
-  if (!n) return null;
-  return { from: maxDate(addDays(dataTo, -(n - 1)), dataFrom), to: dataTo };
+  const today = torontoToday();
+  const [y, m] = today.split('-').map(Number);
+  let start;
+  if (preset === 'mtd') start = `${y}-${String(m).padStart(2, '0')}-01`;
+  else if (preset === 'qtd') start = `${y}-${String(Math.floor((m - 1) / 3) * 3 + 1).padStart(2, '0')}-01`;
+  else start = `${y}-01-01`;
+  const end = minDate(addDays(today, -1), dataTo);
+  if (start > end) return { empty: true, start };
+  return { from: maxDate(start, dataFrom), to: end };
+}
+
+function compareRange(mode, range, customStart) {
+  if (!range || range.empty) return null;
+  const len = daysBetween(range.from, range.to);
+  if (mode === 'recent') { const cto = addDays(range.from, -1); return { from: addDays(cto, -(len - 1)), to: cto }; }
+  if (mode === 'lastyear') { const from = minusYear(range.from); return { from, to: addDays(from, len - 1) }; }
+  if (!customStart) return null;
+  return { from: customStart, to: addDays(customStart, len - 1) };
 }
 
 // ── formatting ───────────────────────────────────────────────────────────────
 const money = new Intl.NumberFormat('en-CA', { style: 'currency', currency: 'CAD', maximumFractionDigits: 0 });
 const fmtMoney = (v) => (v === null || v === undefined ? '—' : money.format(v));
 const fmtPct = (v) => (v === null || v === undefined ? '—' : `${(v * 100).toFixed(1)}%`);
-const fmtInt = (v) => (v === null || v === undefined ? '—' : Number(v).toLocaleString('en-CA'));
 const fmtRatio = (v) => (v === null || v === undefined ? '—' : v.toFixed(2));
-const fmtChange = (v) => {
-  if (v === null || v === undefined) return '—';
-  if (Math.abs(v) < 0.005) return '0.00';
-  return `${v > 0 ? '↑' : '↓'} ${Math.abs(v).toFixed(2)}`; // arrows, not triangles (Hera 2026-12-07)
-};
+const fmtDays = (v) => (v === null || v === undefined ? '—' : `${Math.round(v).toLocaleString('en-CA')} d`);
+const fmtInt = (v) => (v === null || v === undefined ? '—' : Number(v).toLocaleString('en-CA'));
 
-// Header hover texts (2026-12-07, Hera: every column explains itself).
+// kind: 'money' | 'pct' | 'ratio' | 'days'; better: 'up' | 'down' | null
+// (2026-12-08, buyer: green = good, red = bad, black = small change)
 const COLUMNS = [
   { key: 'name', label: 'Name', align: 'left',
     tip: 'Type → Supplier → SKU. Supplier = the SKU’s supplier after the supplier rule (Settings › Supplier rule). Click the small arrow before a name to open the row (arrow down) or close it (arrow up).' },
-  { key: 'netSales', label: 'Net sales', fmt: fmtMoney,
-    tip: 'Sales in the period after discounts and returns, without taxes and shipping (Shopify “Net sales”).' },
-  { key: 'grossProfit', label: 'Gross profit', fmt: fmtMoney,
-    tip: 'Net sales − cost of goods sold. The cost is the cost per item at the moment of the sale (Shopify “Gross profit”). Freight and duties are not included.' },
-  { key: 'gmPct', label: 'GM %', fmt: fmtPct,
-    tip: 'Gross margin = Gross profit ÷ Net sales.' },
-  { key: 'avgInv', label: 'Avg. inventory', fmt: fmtMoney,
-    tip: 'Average inventory at cost: every day’s end-of-day inventory (units × cost per item, all locations), added up and divided by the number of days in the period.' },
-  { key: 'endInv', label: 'End inventory', fmt: fmtMoney,
-    tip: 'Inventory at cost (units × cost per item, all locations) at the end of the last day of the period.' },
-  { key: 'gmroi', label: 'GMROI', fmt: fmtRatio,
-    tip: 'Gross profit ÷ Avg. inventory, annualised (× 365 ÷ days in the period), so periods of any length compare. 2.00 = every $1 of inventory earns $2 of gross profit a year. Hover a value for the figure of the period itself.' },
-  { key: 'gmroiChange', label: 'vs prev.', fmt: fmtChange,
-    tip: 'GMROI minus the GMROI of the period of the same length just before (dates under the filters). “—” when that period starts before 2026-03-01.' },
-  { key: 'invShare', label: 'Inv. share', fmt: fmtPct,
-    tip: 'This row’s Avg. inventory ÷ the Avg. inventory of the row it belongs to (type of the total, supplier of its type, SKU of its supplier).' },
-  { key: 'gpShare', label: 'GP share', fmt: fmtPct,
-    tip: 'This row’s Gross profit ÷ the Gross profit of the row it belongs to (type of the total, supplier of its type, SKU of its supplier).' },
-  { key: 'units', label: 'Units sold', fmt: fmtInt,
-    tip: 'Units sold in the period minus units returned (Shopify “Net items sold”).' },
-  { key: 'daysOfInv', label: 'Days of inv.', fmt: fmtInt,
-    tip: 'End inventory ÷ average daily cost of goods sold in the period: how many days the stock lasts at the period’s selling pace.' },
-  { key: 'dcShare', label: 'DC share', fmt: fmtPct,
-    tip: 'Share of the End inventory (at cost) that is discontinued (custom.discontinued = true).' },
+  { key: 'netSales', label: 'Net Sales', kind: 'money', better: 'up',
+    tip: 'Sales after discounts and returns, without taxes and shipping (Shopify “Net sales”), at the chosen locations.' },
+  { key: 'grossProfit', label: 'Gross Profit', kind: 'money', better: 'up',
+    tip: 'Net Sales − cost of goods sold. The cost is the cost per item at the moment of the sale. Freight and duties are not included.' },
+  { key: 'grossMargin', label: 'Gross Margin', kind: 'pct', better: 'up',
+    tip: 'Gross Profit ÷ Net Sales.' },
+  { key: 'avgInventory', label: 'Average Inventory', kind: 'money', better: 'down',
+    tip: 'Average stock at cost: every day’s end-of-day stock (units × cost per item) at the chosen locations, added up and divided by the number of days.' },
+  { key: 'gmroi', label: 'GMROI', kind: 'ratio', better: 'up',
+    tip: 'Gross Profit ÷ Average Inventory, annualised (× 365 ÷ days), so periods of any length compare. 2.00 = every $1 of stock earns $2 of gross profit a year. Hover a value for the figure of the period itself.' },
+  { key: 'inStock', label: 'In-Stock Rate', kind: 'pct', better: 'up',
+    tip: 'Average share of days in stock of the row’s top 20 % SKUs by units sold. A day counts as out of stock when any chosen store that carries the SKU had none. On a SKU row: that SKU’s own share.' },
+  { key: 'turnDays', label: 'Inventory Turn (days)', kind: 'days', better: 'down',
+    tip: 'How many days the stock lasts at the period’s selling pace: Average Inventory ÷ average daily cost of goods sold (= 365 ÷ annualised turns). Lower is better.' },
+  { key: 'dusty', label: 'Dusty Stock', kind: 'pct', better: null,
+    tip: 'Share of today’s stock value (at the chosen locations) that sold nothing in the last 180 days. Items first stocked less than 180 days ago are never dusty. Always as of the last synced day — the period does not change it, so there is no compare. On a SKU row: Yes / No.' },
+  { key: 'dcType', label: 'DC % of Type', kind: 'pct', better: 'down',
+    tip: 'Share of the row’s end-of-period stock value that is discontinued (Type row: of the whole type; Supplier / SKU row: of its own stock).' },
+  { key: 'dcAll', label: 'DC % of All', kind: 'pct', better: 'down',
+    tip: 'The row’s discontinued stock value ÷ ALL discontinued stock value (every type, at the chosen locations), at the end of the period.' },
 ];
 
-const MIN_INV_TIP = 'Hides SKUs whose Avg. inventory (at cost) in the period is below this amount. '
+const MIN_INV_TIP = 'Hides SKUs whose Average Inventory (at cost) in the period is below this amount. '
   + 'Only the SKU rows are hidden — type and supplier rows still count every SKU. '
-  + 'Use it to skip small SKUs whose GMROI jumps around. Empty = show every SKU.';
+  + 'Use it to skip small SKUs whose numbers jump around. Empty = show every SKU.';
 
+function fmtValue(kind, v) {
+  if (kind === 'money') return fmtMoney(v);
+  if (kind === 'pct') return fmtPct(v);
+  if (kind === 'days') return fmtDays(v);
+  return fmtRatio(v);
+}
+// change: points for pct columns, % for the others
+function fmtChange(kind, d) {
+  if (d === null || d === undefined) return null;
+  const arrow = d > 0 ? '↑ ' : d < 0 ? '↓ ' : '';
+  if (kind === 'pct') return `${arrow}${Math.abs(d * 100).toFixed(1)} pts`;
+  return `${arrow}${Math.abs(d * 100).toFixed(1)}%`;
+}
+function changeColor(col, d) {
+  if (d === null || d === undefined || !col.better) return undefined;
+  const small = col.kind === 'pct' ? Math.abs(d) < 0.005 : Math.abs(d) < 0.02;
+  if (small) return '#303030';
+  const good = col.better === 'up' ? d > 0 : d < 0;
+  return good ? GREEN : RED;
+}
+
+const cur = (row, key) => (row.metrics && row.metrics[key] ? row.metrics[key][0] : null);
 function sortRows(rows, sort) {
   const dir = sort.dir === 'asc' ? 1 : -1;
   return [...rows].sort((a, b) => {
     if (sort.key === 'name') return dir * String(a.name || '').localeCompare(String(b.name || ''));
-    const x = a[sort.key];
-    const y = b[sort.key];
+    const x = cur(a, sort.key);
+    const y = cur(b, sort.key);
     const xn = x === null || x === undefined;
     const yn = y === null || y === undefined;
     if (xn && yn) return 0;
@@ -130,21 +177,24 @@ function gmroiColor(v, th) {
   return undefined;
 }
 
-// Multi-select button text that never changes the box width (2026-12-07,
-// Hera: the filter boxes grew and wrapped the row as more were ticked).
+// Multi-select button text that never changes the box width.
 const countDisplay = (emptyLabel) => (selected, allValues) => {
   if (!selected.length) return emptyLabel;
   if (selected.length === allValues.length) return 'ALL';
   return `${selected.length} selected`;
 };
 
-const th = { padding: '8px 10px', fontSize: 12, fontWeight: 600, color: SUBDUED, borderBottom: '1px solid #e1e3e5', whiteSpace: 'nowrap', cursor: 'pointer', userSelect: 'none', background: '#f7f7f7' };
-const td = { padding: '7px 10px', fontSize: 13, borderBottom: '1px solid #f1f1f1', whiteSpace: 'nowrap' };
+const th = { padding: '8px 10px', fontSize: 12, fontWeight: 600, color: SUBDUED, borderBottom: '1px solid #e1e3e5', whiteSpace: 'nowrap', cursor: 'pointer', userSelect: 'none', background: '#f7f7f7', verticalAlign: 'bottom' };
+const td = { padding: '7px 10px', fontSize: 13, borderBottom: '1px solid #f1f1f1', whiteSpace: 'nowrap', verticalAlign: 'top' };
 const BOX = { background: 'white', borderRadius: 12, boxShadow: '0 1px 0 rgba(0,0,0,0.07), 0 0 0 1px rgba(0,0,0,0.08)', overflowX: 'auto' };
 const toggleBtn = { border: 'none', background: 'none', cursor: 'pointer', padding: 0, width: 18, height: 18, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: SUBDUED };
+const smallBtnStyle = { fontSize: 13, padding: '5px 12px', borderRadius: 8, minHeight: 32, border: '1px solid #c9cccf', background: 'white', cursor: 'pointer' };
+const dcBadge = { marginLeft: 6, fontSize: 11, padding: '1px 6px', borderRadius: 8, background: '#fde8e8', color: RED };
+const conflictBadge = { marginLeft: 6, fontSize: 11, padding: '1px 6px', borderRadius: 8, background: '#fff1c2', color: '#8a6100' };
+const hintLabel = { borderBottom: '1px dotted #8a8a8a', cursor: 'help' };
+const HIGHLIGHT = '#dbeafe'; // clicked row
 
-// Open / close chevron (2026-12-07, Hera): points down = can open,
-// up = can close.
+// Open / close chevron: points down = can open, up = can close.
 function Chevron({ open }) {
   return (
     <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" style={{ display: 'block' }}>
@@ -153,11 +203,6 @@ function Chevron({ open }) {
     </svg>
   );
 }
-const smallBtnStyle = { fontSize: 13, padding: '5px 12px', borderRadius: 8, minHeight: 32, border: '1px solid #c9cccf', background: 'white', cursor: 'pointer' };
-const dcBadge = { marginLeft: 6, fontSize: 11, padding: '1px 6px', borderRadius: 8, background: '#fde8e8', color: RED };
-const conflictBadge = { marginLeft: 6, fontSize: 11, padding: '1px 6px', borderRadius: 8, background: '#fff1c2', color: '#8a6100' };
-const hintLabel = { borderBottom: '1px dotted #8a8a8a', cursor: 'help' };
-const HIGHLIGHT = '#dbeafe'; // clicked row
 
 function HeaderRow({ sort, onSort }) {
   return (
@@ -179,12 +224,16 @@ function BuyerGMROI() {
   const navigate = useNavigate();
   const [meta, setMeta] = useState(null);
   const [metaError, setMetaError] = useState('');
-  const [preset, setPreset] = useState('28');
-  const [range, setRange] = useState(null); // { from, to }
+  const [preset, setPreset] = useState('mtd');
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
+  const [customRange, setCustomRange] = useState(null);
+  const [compare, setCompare] = useState(null); // null until the default is chosen
+  const [compareStartText, setCompareStartText] = useState('');
+  const [compareStart, setCompareStart] = useState('');
+  const [locs, setLocs] = useState(null);     // ticked location ids (null = every location)
   const [types, setTypes] = useState(null);   // ticked type keys (null = every type)
-  const [suppliers, setSuppliers] = useState([]); // selected supplier names ([] = ALL)
+  const [suppliers, setSuppliers] = useState([]); // ticked supplier names ([] = ALL)
   const [dc, setDc] = useState('all');
   const [minInvText, setMinInvText] = useState('');
   const [minInv, setMinInv] = useState(0);
@@ -193,7 +242,7 @@ function BuyerGMROI() {
   const [error, setError] = useState('');
   const [expanded, setExpanded] = useState(() => new Set());
   const [skuData, setSkuData] = useState({}); // supplierKey → { loading, rows, error, shown }
-  const [sort, setSort] = useState({ key: 'avgInv', dir: 'desc' });
+  const [sort, setSort] = useState({ key: 'netSales', dir: 'desc' });
   const [searchText, setSearchText] = useState('');
   const [searchQ, setSearchQ] = useState('');
   const [search, setSearch] = useState(null); // { loading, rows, error, more }
@@ -227,6 +276,49 @@ function BuyerGMROI() {
   const dataFrom = meta && meta.status ? meta.status.dataFrom : null;
   const dataTo = meta && meta.status ? meta.status.dataTo : null;
 
+  // ── Period ─────────────────────────────────────────────────────────────────
+  const range = useMemo(() => {
+    if (!dataTo) return null;
+    if (preset === 'custom') return customRange;
+    return presetRange(preset, dataFrom, dataTo);
+  }, [preset, customRange, dataFrom, dataTo]);
+
+  useEffect(() => {
+    if (preset !== 'custom' || customRange || !dataTo) return;
+    const r = presetRange('mtd', dataFrom, dataTo);
+    const from = r.empty ? maxDate(addDays(dataTo, -6), dataFrom) : r.from;
+    setCustomFrom(from); setCustomTo(dataTo); setCustomRange({ from, to: dataTo });
+  }, [preset, customRange, dataFrom, dataTo]);
+
+  const applyCustom = () => {
+    if (!customFrom || !customTo) return setError('Choose a start and an end date.');
+    if (customFrom > customTo) return setError('The start date is after the end date.');
+    setError('');
+    setCustomRange({ from: maxDate(customFrom, dataFrom), to: minDate(customTo, dataTo) });
+  };
+
+  // ── Compare (default: vs Last Year once a year of data exists) ────────────
+  useEffect(() => {
+    if (compare !== null || !range || range.empty || !dataFrom) return;
+    setCompare(minusYear(range.from) >= dataFrom ? 'lastyear' : 'recent');
+  }, [compare, range, dataFrom]);
+
+  const applyCompareStart = () => {
+    if (!compareStartText) return setError('Choose the first day of the compare period.');
+    setError('');
+    setCompareStart(compareStartText);
+  };
+  const cRange = useMemo(() => (compare ? compareRange(compare, range, compareStart) : null), [compare, range, compareStart]);
+  const compareTooLate = !!(cRange && dataTo && cRange.to > dataTo);
+
+  // ── Location ───────────────────────────────────────────────────────────────
+  const locOptions = useMemo(
+    () => ((meta && meta.locations) || []).map(l => ({ value: l.id, label: l.online ? 'Online' : l.name })),
+    [meta]
+  );
+  const selectedLocs = useMemo(() => (locs === null ? locOptions.map(o => o.value) : locs), [locs, locOptions]);
+  const allLocs = selectedLocs.length === locOptions.length;
+
   // ── Type (every type, all ticked by default) ──────────────────────────────
   const typeOptions = useMemo(
     () => ((meta && meta.types) || []).map(t => ({ value: t.key, label: t.name })),
@@ -257,56 +349,36 @@ function BuyerGMROI() {
     });
   }, [supplierOptionsKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Period ─────────────────────────────────────────────────────────────────
-  useEffect(() => {
-    if (!dataTo) return;
-    if (preset === 'custom') {
-      if (!customFrom || !customTo) {
-        const r = presetRange('28', dataFrom, dataTo);
-        setCustomFrom(r.from);
-        setCustomTo(r.to);
-        setRange(r);
-      }
-      return;
-    }
-    setRange(presetRange(preset, dataFrom, dataTo));
-  }, [preset, dataFrom, dataTo]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const applyCustom = () => {
-    if (!customFrom || !customTo) return setError('Choose a start and an end date.');
-    if (customFrom > customTo) return setError('The start date is after the end date.');
-    setError('');
-    setRange({ from: maxDate(customFrom, dataFrom), to: customTo > dataTo ? dataTo : customTo });
-  };
-
-  // shared query (period + Type + Supplier + DC)
+  // shared query: period, compare, locations, Type, Supplier, Reg/DC
+  const ready = !!(range && !range.empty && compare !== null);
   const filterQuery = useMemo(() => {
     const p = new URLSearchParams();
-    if (range) { p.set('from', range.from); p.set('to', range.to); }
+    if (range && !range.empty) { p.set('from', range.from); p.set('to', range.to); }
+    if (cRange && !compareTooLate) { p.set('cfrom', cRange.from); p.set('cto', cRange.to); }
+    if (!allLocs) p.set('locs', selectedLocs.join(','));
     if (!allTypes) p.set('types', JSON.stringify(selectedTypes));
     if (suppliers.length) p.set('suppliers', JSON.stringify(suppliers));
     p.set('dc', dc);
     return p;
-  }, [range, allTypes, selectedTypes, suppliers, dc]);
+  }, [range, cRange, compareTooLate, allLocs, selectedLocs, allTypes, selectedTypes, suppliers, dc]);
   const filterKey = filterQuery.toString();
 
-  const nothingChosen = !!meta && !selectedTypes.length;
+  const nothingChosen = !!meta && (!selectedTypes.length || !selectedLocs.length);
 
   // ── summary ────────────────────────────────────────────────────────────────
   useEffect(() => {
-    if (!range) return;
+    if (!ready) return;
     if (nothingChosen) { setSummary(null); return; }
     const id = ++reqId.current;
-    const p = new URLSearchParams(filterQuery);
     setLoading(true);
     setError('');
     setSkuData({});
-    fetch(`/api/gmroi/summary?${p.toString()}`)
+    fetch(`/api/gmroi/summary?${filterKey}`)
       .then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.error || 'Could not load the numbers.'); return d; })
       .then(d => { if (id === reqId.current) setSummary(d); })
       .catch(e => { if (id === reqId.current) { setSummary(null); setError(e.message); } })
       .finally(() => { if (id === reqId.current) setLoading(false); });
-  }, [range, filterKey, nothingChosen]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ready, filterKey, nothingChosen]);
 
   // ── SKUs of one supplier ───────────────────────────────────────────────────
   const loadSkus = useCallback((typeRow, sup) => {
@@ -340,17 +412,18 @@ function BuyerGMROI() {
     setSkuData({}); // the effect above loads the open suppliers again
   };
 
-  // ── Find SKU (2026-12-07, Hera: "how do I see one SKU's GMROI?") ──────────
+  // ── Find SKU ───────────────────────────────────────────────────────────────
   useEffect(() => {
-    if (!searchQ || !range) { setSearch(null); return; }
+    if (!searchQ || !ready) { setSearch(null); return; }
     const id = ++searchId.current;
     setSearch(s => ({ ...(s || {}), loading: true, error: '' }));
-    const p = new URLSearchParams({ from: range.from, to: range.to, q: searchQ });
+    const p = new URLSearchParams(filterQuery);
+    p.set('q', searchQ);
     fetch(`/api/gmroi/search?${p.toString()}`)
       .then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.error || 'Search failed.'); return d; })
       .then(d => { if (id === searchId.current) setSearch({ loading: false, rows: d.rows, more: d.more, error: '' }); })
       .catch(e => { if (id === searchId.current) setSearch({ loading: false, rows: [], error: e.message }); });
-  }, [searchQ, range]);
+  }, [searchQ, ready, filterKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const runSearch = () => setSearchQ(searchText.trim());
   const clearSearch = () => { setSearchText(''); setSearchQ(''); };
@@ -370,18 +443,15 @@ function BuyerGMROI() {
   };
 
   const thresholds = (meta && meta.settings && meta.settings.thresholds) || {};
+  const hasCompare = !!(summary && summary.cfrom);
 
   // props of a clickable, highlightable row
   const rowProps = (key, base = {}) => ({
     onClick: () => setActiveRow(a => (a === key ? null : key)),
-    style: {
-      ...base,
-      cursor: 'pointer',
-      ...(activeRow === key ? { background: HIGHLIGHT } : {}),
-    },
+    style: { ...base, cursor: 'pointer', ...(activeRow === key ? { background: HIGHLIGHT } : {}) },
   });
 
-  // ── rows ───────────────────────────────────────────────────────────────────
+  // ── cells: current / compare / change ─────────────────────────────────────
   const renderCells = (row, level, opts = {}) => COLUMNS.map((c) => {
     if (c.key === 'name') {
       return (
@@ -400,15 +470,24 @@ function BuyerGMROI() {
         </td>
       );
     }
-    const v = row[c.key];
-    let color;
-    if (c.key === 'gmroi') color = gmroiColor(v, opts.th);
-    if (c.key === 'gmroiChange' && v !== null && v !== undefined && Math.abs(v) >= 0.005) color = v > 0 ? GREEN : RED;
+    const m = (row.metrics && row.metrics[c.key]) || [null, null, null];
+    const [v, p, d] = m;
+    let main = fmtValue(c.kind, v);
+    if (c.key === 'dusty' && opts.sku) main = v === null ? '—' : v ? 'Yes' : 'No';
+    const mainColor = c.key === 'gmroi' ? gmroiColor(v, opts.th) : (c.key === 'dusty' && opts.sku && v ? RED : undefined);
     const title = c.key === 'gmroi' && row.gmroiRaw !== null && row.gmroiRaw !== undefined
       ? `For the period itself (not annualised): ${row.gmroiRaw.toFixed(3)}` : undefined;
+    const showCompare = hasCompare && c.key !== 'dusty';
+    const chg = fmtChange(c.kind, d);
     return (
-      <td key={c.key} title={title} style={{ ...td, textAlign: 'right', color, fontWeight: c.key === 'gmroi' ? 650 : undefined }}>
-        {c.fmt(v)}
+      <td key={c.key} title={title} style={{ ...td, textAlign: 'right' }}>
+        <div style={{ color: mainColor, fontWeight: c.key === 'gmroi' ? 650 : undefined }}>{main}</div>
+        {showCompare && (
+          <div style={{ fontSize: 12, lineHeight: '16px', marginTop: 2 }}>
+            <span style={{ color: SUBDUED }}>{fmtValue(c.kind, p)}</span>
+            {chg && <span style={{ color: changeColor(c, d), marginLeft: 6 }}>{chg}</span>}
+          </div>
+        )}
       </td>
     );
   });
@@ -466,7 +545,7 @@ function BuyerGMROI() {
         for (const k of rows.slice(0, sd.shown)) {
           body.push(
             <tr key={`${s.key}|${k.key}`} {...rowProps(`${s.key}|${k.key}`)}>
-              {renderCells(k, 2, { th: dTh, label: skuLabel(k), sub: [k.barcode, k.type].filter(Boolean).join(' · ') })}
+              {renderCells(k, 2, { th: dTh, sku: true, label: skuLabel(k), sub: [k.barcode, k.type].filter(Boolean).join(' · ') })}
             </tr>
           );
         }
@@ -489,6 +568,13 @@ function BuyerGMROI() {
   // ── page ───────────────────────────────────────────────────────────────────
   const st = meta && meta.status;
   const notReady = meta && !dataTo;
+  const onlyOnline = selectedLocs.length > 0 && selectedLocs.every(id => id === '0');
+  let compareNote = '';
+  if (summary && ready) {
+    if (summary.cfrom) compareNote = ` · compared with ${fmtDay(summary.cfrom)} – ${fmtDay(summary.cto)}`;
+    else if (compareTooLate) compareNote = ' · the compare period runs past the last synced day — no compare';
+    else if (cRange) compareNote = ` · no data for the compare period (${fmtDay(cRange.from)} – ${fmtDay(cRange.to)}; data starts ${fmtDay(dataFrom)})`;
+  }
 
   return (
     <Page
@@ -512,7 +598,7 @@ function BuyerGMROI() {
                 <BlockStack gap="200">
                   <Text variant="headingMd" as="h2">Preparing the data</Text>
                   <Text as="p">
-                    The first update reads every day from {st.backfillFrom} to yesterday from Shopify. This can take an hour or more;
+                    The first update reads every day from {st.backfillFrom} to yesterday from Shopify, per location. This takes a few hours;
                     the page fills in when it is done.
                   </Text>
                   <Text tone="subdued" as="p">
@@ -529,7 +615,7 @@ function BuyerGMROI() {
                 <BlockStack gap="300">
                   <InlineStack gap="300" blockAlign="end" wrap>
                     <div style={{ width: 170 }}>
-                      <Select label="Period" options={PRESETS} value={preset} onChange={setPreset} />
+                      <Select label="Period" options={PERIODS} value={preset} onChange={setPreset} />
                     </div>
                     {preset === 'custom' && (
                       <>
@@ -542,6 +628,28 @@ function BuyerGMROI() {
                         <Button onClick={applyCustom}>Apply</Button>
                       </>
                     )}
+                    <div style={{ width: 160 }}>
+                      <Select label="Compare" options={COMPARES} value={compare || 'recent'} onChange={setCompare} />
+                    </div>
+                    {compare === 'custom' && (
+                      <>
+                        <div style={{ width: 160 }}>
+                          <TextField
+                            label={(
+                              <Tooltip content="First day of the compare period. It always has the same number of days as the period." dismissOnMouseOut width="wide">
+                                <span style={hintLabel}>Compare from</span>
+                              </Tooltip>
+                            )}
+                            type="date" value={compareStartText} onChange={setCompareStartText} min={dataFrom} max={dataTo} autoComplete="off"
+                          />
+                        </div>
+                        <Button onClick={applyCompareStart}>Apply</Button>
+                      </>
+                    )}
+                    <div style={{ width: 170 }}>
+                      <MultiSelectDropdown label="Location" options={locOptions} selected={selectedLocs} onChange={setLocs}
+                        placeholder="None" showSelectAll formatDisplay={countDisplay('None')} />
+                    </div>
                     <div style={{ width: 170 }}>
                       <MultiSelectDropdown label="Type" options={typeOptions} selected={selectedTypes} onChange={setTypes}
                         placeholder="None" showSelectAll formatDisplay={countDisplay('None')} />
@@ -550,8 +658,8 @@ function BuyerGMROI() {
                       <MultiSelectDropdown label="Supplier" options={supplierOptions} selected={suppliers} onChange={setSuppliers}
                         placeholder="ALL" formatDisplay={countDisplay('ALL')} />
                     </div>
-                    <div style={{ width: 160 }}>
-                      <Select label="Discontinued" value={dc} onChange={setDc}
+                    <div style={{ width: 120 }}>
+                      <Select label="Reg/DC" value={dc} onChange={setDc}
                         options={[{ label: 'ALL', value: 'all' }, { label: 'REG', value: 'exclude' }, { label: 'DC', value: 'only' }]} />
                     </div>
                   </InlineStack>
@@ -570,7 +678,7 @@ function BuyerGMROI() {
                     <div style={{ width: 320 }} onKeyDown={(e) => { if (e.key === 'Enter') runSearch(); }}>
                       <TextField
                         label={(
-                          <Tooltip content="Find one SKU by barcode, SKU or name and see its numbers for the chosen period. Searches every type and ignores the other filters. Press Enter." dismissOnMouseOut width="wide">
+                          <Tooltip content="Find one SKU by barcode, SKU or name and see its numbers for the chosen period, compare and locations. Searches every type and ignores the Type, Supplier and Reg/DC filters. Press Enter." dismissOnMouseOut width="wide">
                             <span style={hintLabel}>Find SKU</span>
                           </Tooltip>
                         )}
@@ -582,15 +690,21 @@ function BuyerGMROI() {
                     </div>
                   </InlineStack>
                   <Text tone="subdued" as="p" variant="bodySm">
-                    {range ? `${range.from} – ${range.to}` : ''}
-                    {summary && summary.prevFrom ? ` · compared with ${summary.prevFrom} – ${summary.prevTo}` : ''}
-                    {` · data up to ${dataTo} · GMROI is annualised · costs exclude freight and duties · Hide group types not counted`}
+                    {range && !range.empty ? `${fmtDay(range.from)} – ${fmtDay(range.to)}` : ''}
+                    {compareNote}
+                    {` · data up to ${fmtDay(dataTo)} · Dusty Stock as of ${fmtDay(dataTo)} · GMROI is annualised · costs exclude freight and duties · Hide group types and HQ not counted`}
                   </Text>
                 </BlockStack>
               </Card>
             )}
 
-            {nothingChosen && dataTo && <Banner tone="info">Choose at least one type.</Banner>}
+            {range && range.empty && (
+              <Banner tone="info">
+                No full day yet in this {preset === 'mtd' ? 'month' : preset === 'qtd' ? 'quarter' : 'year'} — today is never counted. Come back tomorrow or choose another period.
+              </Banner>
+            )}
+            {nothingChosen && dataTo && <Banner tone="info">Choose at least one location and one type.</Banner>}
+            {onlyOnline && dataTo && <Banner tone="info">Online has no stock of its own (online orders ship from MTL10), so the stock columns stay empty with only Online chosen.</Banner>}
             {meta && meta.conflictCount > 0 && (
               <Banner tone="warning" title={`${meta.conflictCount} SKU${meta.conflictCount === 1 ? ' has' : 's have'} more than one supplier and no supplier rule fits`}
                 action={{ content: 'See the list', onAction: () => navigate('/buyer/gmroi/settings') }}>
@@ -602,7 +716,7 @@ function BuyerGMROI() {
         </Layout.Section>
       </Layout>
 
-      {dataTo && (
+      {dataTo && ready && !nothingChosen && (
         <div style={{ marginTop: 16 }}>
           <FullBleed>
             <div style={{ maxWidth: TABLE_MAX_WIDTH, margin: '0 auto' }}>
@@ -626,6 +740,7 @@ function BuyerGMROI() {
                           <tr key={k.key} {...rowProps(`search|${k.key}`)}>
                             {renderCells(k, 0, {
                               th: k.groupId ? thresholds[k.groupId] : null,
+                              sku: true,
                               label: skuLabel(k),
                               sub: [k.barcode, `${k.typeName} › ${k.supplier}`].filter(Boolean).join(' · '),
                             })}
@@ -640,18 +755,16 @@ function BuyerGMROI() {
                 </div>
               )}
 
-              {!nothingChosen && (
-                <div style={BOX}>
-                  {loading && !summary ? (
-                    <div style={{ padding: 16 }}><Text tone="subdued">Loading...</Text></div>
-                  ) : summary ? (
-                    <table style={{ width: '100%', borderCollapse: 'collapse', opacity: loading ? 0.5 : 1 }}>
-                      <thead><HeaderRow sort={sort} onSort={onSort} /></thead>
-                      <tbody>{body}</tbody>
-                    </table>
-                  ) : null}
-                </div>
-              )}
+              <div style={BOX}>
+                {loading && !summary ? (
+                  <div style={{ padding: 16 }}><Text tone="subdued">Loading...</Text></div>
+                ) : summary ? (
+                  <table style={{ width: '100%', borderCollapse: 'collapse', opacity: loading ? 0.5 : 1 }}>
+                    <thead><HeaderRow sort={sort} onSort={onSort} /></thead>
+                    <tbody>{body}</tbody>
+                  </table>
+                ) : null}
+              </div>
             </div>
           </FullBleed>
         </div>

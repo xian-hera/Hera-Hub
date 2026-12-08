@@ -3,12 +3,15 @@
 //   GET  /meta       sync status, data range, departments, types (Type filter),
 //                    suppliers (po_suppliers + types), conflictCount, settings,
 //                    vendors (no longer used by the page)
-//   GET  /summary    ?from&to&types=["hair"]&suppliers=["x"]&dc=all|only|exclude
-//                    (depts=… and vendors=[…] still accepted, the page no longer sends them)
-//                    → total + types (each with its suppliers)
+//                    locations (filter; rev. 4)
+//   GET  /summary    ?from&to[&cfrom&cto]&locs=id,id&types=["hair"]&suppliers=["x"]&dc=all|only|exclude
+//                    (rev. 4: cfrom/cto = compare period, locs = locations, 0 = Online;
+//                     no locs = every location; vendors=[…] still accepted, unused by the page)
+//                    → total + types (each with its suppliers); every row has
+//                      metrics: { key: [current, compare, change] }
 //   GET  /skus       same + &type=<type key>&supplier=<name>&minInv=<dollars>
 //   GET  /supplier-conflicts   SKUs with 2+ suppliers no rule fits (Settings)
-//   GET  /search     ?from&to&q=<barcode / SKU / name>  (2026-12-07) — one SKU's numbers
+//   GET  /search     same as /summary (period, compare, locs) + &q=<barcode / SKU / name>
 //   GET  /settings   PUT /settings { excludedGroupId, thresholds }
 //   POST /sync       start a sync now (runs in the background)
 
@@ -21,7 +24,6 @@ function parseFilters(q) {
   let vendors = [];
   try { const v = JSON.parse(String(q.vendors || '[]')); if (Array.isArray(v)) vendors = v.map(String); } catch (e) { vendors = []; }
   const dc = ['only', 'exclude'].includes(q.dc) ? q.dc : 'all';
-  const depts = String(q.depts || '').split(',').map(s => s.trim()).filter(Boolean);
   // suppliers = JSON array (2026-12-07, Hera: Supplier filter instead of Vendor)
   let suppliers = [];
   try { const v = JSON.parse(String(q.suppliers || '[]')); if (Array.isArray(v)) suppliers = v.map(String); } catch (e) { suppliers = []; }
@@ -30,10 +32,13 @@ function parseFilters(q) {
   try { const v = JSON.parse(String(q.types || '[]')); if (Array.isArray(v)) types = v.map(String); } catch (e) { types = []; }
   types = types.map(t => (t === G.NO_TYPE ? t : t.trim().toLowerCase()));
   suppliers = suppliers.map(s => s.trim().toLowerCase());
-  return { vendors, types, suppliers, dc, depts };
+  return { vendors, types, suppliers, dc };
 }
 
-// Period checks: valid dates, from ≤ to, inside the synced data.
+// Period checks: valid dates, from ≤ to, inside the synced data. Compare
+// period (cfrom/cto, rev. 4): optional; left out when it starts before the
+// data does (e.g. "vs Last Year" until March 2027). locs: optional list of
+// location ids ("0" = Online); missing = every location.
 async function parsePeriod(q) {
   const st = await G.getStatus();
   if (!st.dataTo) return { error: 'No data yet — the first sync has not finished.', status: 409 };
@@ -43,13 +48,25 @@ async function parsePeriod(q) {
   if (from > to) return { error: 'The start date is after the end date.', status: 400 };
   if (from < st.dataFrom) return { error: `Data starts on ${st.dataFrom}.`, status: 400 };
   if (to > st.dataTo) return { error: `Data is only available up to ${st.dataTo}.`, status: 400 };
-  return { from, to };
+  let cfrom = null; let cto = null;
+  if (q.cfrom || q.cto) {
+    cfrom = String(q.cfrom || ''); cto = String(q.cto || '');
+    if (!G.isIsoDate(cfrom) || !G.isIsoDate(cto) || cfrom > cto) return { error: 'The compare dates are not valid.', status: 400 };
+    if (cto > st.dataTo) return { error: `Compare data is only available up to ${st.dataTo}.`, status: 400 };
+    if (cfrom < st.dataFrom) { cfrom = null; cto = null; }
+  }
+  let locs = null;
+  if (q.locs !== undefined) {
+    locs = String(q.locs).split(',').map(x => x.trim()).filter(x => /^\d+$/.test(x));
+    if (!locs.length) return { error: 'Choose at least one location.', status: 400 };
+  }
+  return { from, to, cfrom, cto, locs, filters: parseFilters(q) };
 }
 
 router.get('/meta', async (req, res) => {
   try {
     const [status, ctx, vendors, suppliers] = await Promise.all([G.getStatus(), G.departmentContext(), G.vendors(), G.suppliers()]);
-    const [types, conflicts] = await Promise.all([G.allTypes(ctx), G.supplierConflicts(ctx)]);
+    const [types, conflicts, locations] = await Promise.all([G.allTypes(ctx), G.supplierConflicts(ctx), G.locations()]);
     res.json({
       status,
       groups: ctx.groups.map(g => ({ id: g.id, name: g.name, types: g.types || [] })),
@@ -60,6 +77,7 @@ router.get('/meta', async (req, res) => {
       types,
       noType: G.NO_TYPE,
       conflictCount: conflicts.length,
+      locations,
     });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -68,7 +86,7 @@ router.get('/summary', async (req, res) => {
   try {
     const p = await parsePeriod(req.query);
     if (p.error) return res.status(p.status).json({ error: p.error });
-    res.json(await G.summary(p.from, p.to, parseFilters(req.query)));
+    res.json(await G.summary(p));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -81,7 +99,7 @@ router.get('/skus', async (req, res) => {
     const supplier = String(req.query.supplier || '');
     if (!type || !supplier) return res.status(400).json({ error: 'type and supplier are required.' });
     const minInv = Number(req.query.minInv) > 0 ? Number(req.query.minInv) : 0;
-    res.json(await G.skus(p.from, p.to, type, supplier, parseFilters(req.query), minInv));
+    res.json(await G.skus(p, type, supplier, minInv));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -89,7 +107,7 @@ router.get('/search', async (req, res) => {
   try {
     const p = await parsePeriod(req.query);
     if (p.error) return res.status(p.status).json({ error: p.error });
-    res.json(await G.search(p.from, p.to, req.query.q));
+    res.json(await G.search(p, req.query.q));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

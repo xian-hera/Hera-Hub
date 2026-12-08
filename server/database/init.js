@@ -1526,6 +1526,12 @@ const initDatabase = async () => {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `);
+    // Tasks sent by Hera Fulfiller (2026-12-08, Hera — claude/FULFILLER_ONLINE_TASK.md):
+    // source = 'fulfiller', source_ref = Fulfiller's own id, so a retried
+    // call never creates the same task twice.
+    await client.query(`ALTER TABLE online_tasks ADD COLUMN IF NOT EXISTS source TEXT`);
+    await client.query(`ALTER TABLE online_tasks ADD COLUMN IF NOT EXISTS source_ref TEXT`);
+    await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_online_tasks_source_ref ON online_tasks (source, source_ref) WHERE source_ref IS NOT NULL`);
     // One row per working day, written at 23:00 Montreal: items = tasks not
     // done that day [{ name, urgent }] (empty = all done).
     await client.query(`
