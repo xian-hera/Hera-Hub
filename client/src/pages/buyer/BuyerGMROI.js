@@ -16,7 +16,7 @@
 //   Filters: Period (Month / Quarter / Year to Date, Custom — never today) ·
 //   Compare (vs Recent, vs Last Year, Custom start; default vs Last Year
 //   once a year of data exists, else vs Recent) · Location (Online = online
-//   sales, no stock of its own) · Type · Supplier · Reg/DC (ALL / REG / DC)
+//   sales, no stock of its own; HQ counted since 2026-12-09, not in In-Stock) · Type · Supplier · Reg/DC (ALL / REG / DC)
 //   · SKU min. avg. inventory · Find SKU.
 // Kept from earlier revisions: hover help on headers and fields, fixed-width
 // filter boxes, 1700 px max table width, row highlight on click, chevrons,
@@ -118,11 +118,11 @@ const COLUMNS = [
   { key: 'gmroi', label: 'GMROI', kind: 'ratio', better: 'up',
     tip: 'Gross Profit ÷ Average Inventory, annualised (× 365 ÷ days), so periods of any length compare. 2.00 = every $1 of stock earns $2 of gross profit a year. Hover a value for the figure of the period itself.' },
   { key: 'inStock', label: 'In-Stock Rate', kind: 'pct', better: 'up',
-    tip: 'Average share of days in stock of the row’s top 20 % SKUs by units sold. A day counts as out of stock when any chosen store that carries the SKU had none. On a SKU row: that SKU’s own share.' },
+    tip: 'Average in-stock share of the row’s top 20 % SKUs by units sold. Each SKU: store-days with stock ÷ all store-days, over the chosen stores that carry it (e.g. 10 stores × 30 days, one store empty all along = 270 ÷ 300 = 90 %). HQ (warehouse) and Online are not stores and don’t count here. On a SKU row: that SKU’s own share.' },
   { key: 'turnDays', label: 'Inventory Turn (days)', kind: 'days', better: 'down',
     tip: 'How many days the stock lasts at the period’s selling pace: Average Inventory ÷ average daily cost of goods sold (= 365 ÷ annualised turns). Lower is better.' },
   { key: 'dusty', label: 'Dusty Stock', kind: 'pct', better: null,
-    tip: 'Share of today’s stock value (at the chosen locations) that sold nothing in the last 180 days. Items first stocked less than 180 days ago are never dusty. Always as of the last synced day — the period does not change it, so there is no compare. On a SKU row: Yes / No.' },
+    tip: 'Share of today’s stock value (at the chosen locations) that sold nothing in the last 90 days. Items first stocked less than 90 days ago are never dusty. Always as of the last synced day — the period does not change it, so there is no compare. On a SKU row: Yes / No.' },
   { key: 'dcType', label: 'DC % of Type', kind: 'pct', better: 'down',
     tip: 'Share of the row’s end-of-period stock value that is discontinued (Type row: of the whole type; Supplier / SKU row: of its own stock).' },
   { key: 'dcAll', label: 'DC % of All', kind: 'pct', better: 'down',
@@ -692,7 +692,7 @@ function BuyerGMROI() {
                   <Text tone="subdued" as="p" variant="bodySm">
                     {range && !range.empty ? `${fmtDay(range.from)} – ${fmtDay(range.to)}` : ''}
                     {compareNote}
-                    {` · data up to ${fmtDay(dataTo)} · Dusty Stock as of ${fmtDay(dataTo)} · GMROI is annualised · costs exclude freight and duties · Hide group types and HQ not counted`}
+                    {` · data up to ${fmtDay(dataTo)} · Dusty Stock as of ${fmtDay(dataTo)} · GMROI is annualised · costs exclude freight and duties · Hide group types not counted`}
                   </Text>
                 </BlockStack>
               </Card>

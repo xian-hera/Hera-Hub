@@ -7,7 +7,11 @@
 //
 // rev. 4 (2026-12-08, buyer feedback): PER LOCATION. Every number can be
 // limited to chosen locations. Locations = Shopify locations, except
-//   • HQ — left out entirely (Hera);
+//   • HQ — first left out entirely (Hera 2026-12-08); since 2026-12-09
+//     (buyer) HQ IS counted: it is a location of its own in the filter and
+//     its stock counts in every stock column — but not in the In-Stock Rate,
+//     which only looks at stores (HQ is the warehouse). HQ history for the
+//     days synced before that is loaded once by a separate HQ-only back-fill;
 //   • OTT(BACKUP) (old OTT01, retired 2026-11) — merged into today's OTT01;
 //   • "Online" (pos_location_id 0) = online sales; it has no stock of its own
 //     (online ships from MTL10 stock, but the buyer chose NOT to count online
@@ -313,7 +317,11 @@ async function syncAttributes(day) {
 // claude/OTT_LOCATION_RENAME_2026-11.md).
 const ONLINE_ID = '0';
 const LOCATION_MERGE = { '35241689161': '107682038070' }; // OTT(BACKUP) → OTT01
-const LOCATION_SKIP_NAMES = ['hq'];
+// Locations left out entirely (by name). Was ['hq'] until 2026-12-09 —
+// emptied when the buyer asked for HQ stock to be counted.
+const LOCATION_SKIP_NAMES = [];
+// Locations that are not stores: never part of the In-Stock Rate (2026-12-09).
+const IN_STOCK_EXCLUDE_NAMES = ['hq'];
 
 async function syncLocations() {
   const data = await gql(`query { locations(first: 100, includeInactive: true) { nodes { id name isActive } } }`, {});
@@ -333,8 +341,12 @@ async function syncLocations() {
 async function locationRules() {
   const r = await pool.query('SELECT location_id, name FROM gmroi_locations');
   const skip = new Set();
-  for (const x of r.rows) if (LOCATION_SKIP_NAMES.includes(lc(x.name))) skip.add(String(x.location_id));
-  return { skip };
+  const notStore = new Set();
+  for (const x of r.rows) {
+    if (LOCATION_SKIP_NAMES.includes(lc(x.name))) skip.add(String(x.location_id));
+    if (IN_STOCK_EXCLUDE_NAMES.includes(lc(x.name))) notStore.add(String(x.location_id));
+  }
+  return { skip, notStore };
 }
 
 // raw Shopify location id → the id we store under, or null to leave out
@@ -369,14 +381,22 @@ async function loadOpenLocSegments() {
   return m;
 }
 
-async function syncLocDay(day, open, rules) {
+// opts.onlyLoc (a Shopify location id): read and write that location only,
+// with its own progress key (HQ back-fill, 2026-12-09). `open` must then hold
+// that location's open segments only.
+async function syncLocDay(day, open, rules, opts = {}) {
+  const only = opts.onlyLoc ? String(opts.onlyLoc) : null;
+  if (only && !/^\d+$/.test(only)) throw new Error('Bad location id');
+  const progressKey = opts.progressKey || 'lastLocDay';
   const inv = await fetchAllRows(
     `FROM inventory_by_location SHOW ending_inventory_units_at_location, ending_inventory_value_at_location ` +
-    `GROUP BY product_variant_id, inventory_location_id HAVING ending_inventory_units_at_location != 0 ` +
+    `GROUP BY product_variant_id, inventory_location_id ${only ? `WHERE inventory_location_id = ${only} ` : ''}` +
+    `HAVING ending_inventory_units_at_location != 0 ` +
     `SINCE ${day} UNTIL ${day} ORDER BY product_variant_id, inventory_location_id ASC`
   );
   const sales = day >= DATA_START ? await fetchAllRows(
     `FROM sales SHOW net_sales, cost_of_goods_sold, gross_profit, net_items_sold GROUP BY product_variant_id, pos_location_id ` +
+    `${only ? `WHERE pos_location_id = ${only} ` : ''}` +
     `SINCE ${day} UNTIL ${day} ORDER BY product_variant_id, pos_location_id ASC`
   ) : [];
 
@@ -449,7 +469,8 @@ async function syncLocDay(day, open, rules) {
         [day, ins.v, ins.l, ins.units, ins.value]
       );
     }
-    await client.query('DELETE FROM gmroi_sales_loc_daily WHERE day = $1::date', [day]);
+    if (only) await client.query('DELETE FROM gmroi_sales_loc_daily WHERE day = $1::date AND location_id = $2', [day, only]);
+    else await client.query('DELETE FROM gmroi_sales_loc_daily WHERE day = $1::date', [day]);
     if (s.v.length) {
       await client.query(
         `INSERT INTO gmroi_sales_loc_daily (day, variant_id, location_id, net_sales_cents, cogs_cents, gp_cents, units)
@@ -459,7 +480,7 @@ async function syncLocDay(day, open, rules) {
       );
     }
     const state = (await client.query(`SELECT value FROM app_settings WHERE key = $1`, [STATE_KEY])).rows[0];
-    const next = { ...((state && state.value) || {}), lastLocDay: day };
+    const next = { ...((state && state.value) || {}), [progressKey]: day };
     await client.query(
       `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2::jsonb, NOW())
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
@@ -505,6 +526,28 @@ async function runSync(reason, opts = {}) {
     }
     const yesterday = addDays(today, -1);
     state = await getState();
+    // HQ back-fill (2026-12-09): days synced while HQ was left out get HQ's
+    // stock and sales once; later days include HQ in the normal run.
+    if (state.hqBackfill !== 'done') {
+      const hq = (await pool.query(`SELECT location_id FROM gmroi_locations WHERE LOWER(name) = 'hq' LIMIT 1`)).rows[0];
+      if (hq && state.lastLocDay) {
+        const hqId = String(hq.location_id);
+        const openHq = new Map();
+        const r = await pool.query('SELECT variant_id, location_id, units, value_cents FROM gmroi_inv_loc_seg WHERE end_day IS NULL AND location_id = $1', [hqId]);
+        for (const x of r.rows) openHq.set(segKey(x.variant_id, x.location_id), { units: Number(x.units), value: Number(x.value_cents) });
+        const rules = await locationRules();
+        let d = state.hqDay ? addDays(state.hqDay, 1) : OPENING_DAY;
+        while (d <= state.lastLocDay) {
+          setStatus({ phase: 'Adding HQ history', day: d });
+          await syncLocDay(d, openHq, rules, { onlyLoc: hqId, progressKey: 'hqDay' });
+          clearCache();
+          d = addDays(d, 1);
+        }
+      }
+      state = await getState();
+      await setSetting(STATE_KEY, { ...state, hqBackfill: 'done' });
+      state = await getState();
+    }
     let day = state.lastLocDay ? addDays(state.lastLocDay, 1) : OPENING_DAY;
     if (day <= yesterday) {
       const open = await loadOpenLocSegments();
@@ -624,11 +667,15 @@ async function attrsAt(day) {
   });
 }
 
-// In-stock share of the period per variant (buyer 2026-12-08): the share of
-// days on which EVERY chosen store that carries the item had stock (out of
-// stock at any one of them = an out-of-stock day). A store carries the item
-// in the period when it had stock on some day of it or sold it there.
-// Online is not a store. → Map id → fraction (null when no store carries it).
+// In-stock share of the period per variant, by STORE-DAYS (buyer 2026-12-09,
+// option A): every carrying store × every day of the period counts once;
+// share = store-days with stock at the end of the day ÷ (carrying stores ×
+// days). E.g. 10 stores, 30 days, 1 store empty all along → 270 ÷ 300 = 90 %.
+// (Replaces the first rule of 2026-12-08, "a day is out of stock when ANY
+// carrying store had none", which the buyer found too severe.)
+// A store carries the item in the period when it had stock on some day of it
+// or sold it there. Online and HQ are not stores. → Map id → fraction (null
+// when no store carries it).
 async function inStockShares(from, to, locs, ids) {
   const sl = stockLocs(locs);
   const out = new Map();
@@ -639,8 +686,10 @@ async function inStockShares(from, to, locs, ids) {
   const missing = ids.filter(id => !store.data.has(id));
   if (missing.length) {
     const days = daysBetween(from, to);
-    const params = sl ? [from, to, missing, sl] : [from, to, missing];
-    const lf = sl ? ' AND location_id = ANY($4::bigint[])' : ' AND location_id <> 0';
+    // stores only: Online (0) and HQ (warehouse) never count here
+    const notStore = [...(await locationRules()).notStore];
+    const params = sl ? [from, to, missing, notStore, sl] : [from, to, missing, notStore];
+    const lf = ' AND location_id <> 0 AND location_id <> ALL($4::bigint[])' + (sl ? ' AND location_id = ANY($5::bigint[])' : '');
     const r = await pool.query(
       `WITH seg AS (
          SELECT variant_id, location_id, GREATEST(start_day, $1::date) AS s, LEAST(COALESCE(end_day, $2::date), $2::date) AS e
@@ -652,27 +701,15 @@ async function inStockShares(from, to, locs, ids) {
          UNION
          SELECT DISTINCT variant_id, location_id FROM gmroi_sales_loc_daily
           WHERE day BETWEEN $1::date AND $2::date AND units > 0 AND variant_id = ANY($3::bigint[])${lf}
-       ), ncarry AS (
-         SELECT variant_id, COUNT(*) AS n FROM carry GROUP BY variant_id
-       ), ev AS (
-         SELECT variant_id, s AS d, 1 AS delta FROM seg
-         UNION ALL
-         SELECT variant_id, e + 1 AS d, -1 AS delta FROM seg
-       ), agg AS (
-         SELECT variant_id, d, SUM(delta) AS delta FROM ev GROUP BY variant_id, d
-       ), run AS (
-         SELECT variant_id, d,
-                SUM(delta) OVER (PARTITION BY variant_id ORDER BY d) AS cnt,
-                LEAD(d) OVER (PARTITION BY variant_id ORDER BY d) AS nd
-           FROM agg
+       ), indays AS (
+         SELECT variant_id, location_id, SUM(e - s + 1) AS d FROM seg GROUP BY variant_id, location_id
        )
-       SELECT n.variant_id, n.n,
-              COALESCE(SUM(CASE WHEN r.cnt = n.n AND r.nd IS NOT NULL THEN r.nd - r.d ELSE 0 END), 0) AS days_in
-         FROM ncarry n LEFT JOIN run r ON r.variant_id = n.variant_id
-        GROUP BY n.variant_id, n.n`,
+       SELECT c.variant_id, COUNT(*) AS n, COALESCE(SUM(i.d), 0) AS days_in
+         FROM carry c LEFT JOIN indays i ON i.variant_id = c.variant_id AND i.location_id = c.location_id
+        GROUP BY c.variant_id`,
       params
     );
-    const got = new Map(r.rows.map(x => [String(x.variant_id), Number(x.days_in) / days]));
+    const got = new Map(r.rows.map(x => [String(x.variant_id), Number(x.days_in) / (Number(x.n) * days)]));
     for (const id of missing) store.data.set(id, got.has(id) ? got.get(id) : null);
   }
   for (const id of ids) out.set(id, store.data.get(id));
@@ -681,11 +718,11 @@ async function inStockShares(from, to, locs, ids) {
 
 // Dusty stock (buyer 2026-12-08): ALWAYS as of the last synced day ("today"),
 // whatever period is chosen. Per variant at the chosen locations: value of
-// the stock on hand, and dusty = no units sold in the last 180 days (at the
+// the stock on hand, and dusty = no units sold in the last 90 days (at the
 // chosen locations, Online counted when chosen) AND first stocked (at the
-// chosen stores, in our data since 2026-02-28) more than 180 days ago — new
+// chosen stores, in our data since 2026-02-28) more than 90 days ago — new
 // items are never dusty. → { asOf, variants: Map id → { val, dusty } }
-const DUSTY_DAYS = 180;
+const DUSTY_DAYS = 90; // was 180; buyer 2026-12-09
 async function dustySet(dataTo, locs) {
   return cached(`dusty|${dataTo}|${locsKey(locs)}`, async () => {
     const sl = stockLocs(locs);
