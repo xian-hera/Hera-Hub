@@ -114,7 +114,7 @@ const COLUMNS = [
   { key: 'grossMargin', label: 'Gross Margin', kind: 'pct', better: 'up',
     tip: 'Gross Profit ÷ Net Sales.' },
   { key: 'avgInventory', label: 'Average Inventory', kind: 'money', better: 'down',
-    tip: 'Average stock at cost: every day’s end-of-day stock (units × cost per item) at the chosen locations, added up and divided by the number of days.' },
+    tip: 'Average stock at cost: every day’s end-of-day stock (units × cost per item) at the chosen locations (HQ included), added up and divided by the number of days.' },
   { key: 'gmroi', label: 'GMROI', kind: 'ratio', better: 'up',
     tip: 'Gross Profit ÷ Average Inventory, annualised (× 365 ÷ days), so periods of any length compare. 2.00 = every $1 of stock earns $2 of gross profit a year. Hover a value for the figure of the period itself.' },
   { key: 'inStock', label: 'In-Stock Rate', kind: 'pct', better: 'up',
@@ -122,11 +122,11 @@ const COLUMNS = [
   { key: 'turnDays', label: 'Inventory Turn (days)', kind: 'days', better: 'down',
     tip: 'How many days the stock lasts at the period’s selling pace: Average Inventory ÷ average daily cost of goods sold (= 365 ÷ annualised turns). Lower is better.' },
   { key: 'dusty', label: 'Dusty Stock', kind: 'pct', better: null,
-    tip: 'Share of today’s stock value (at the chosen locations) that sold nothing in the last 90 days. Items first stocked less than 90 days ago are never dusty. Always as of the last synced day — the period does not change it, so there is no compare. On a SKU row: Yes / No.' },
+    tip: 'Share of today’s stock value (at the chosen locations, HQ included) that sold nothing in the last 90 days. Items first stocked less than 90 days ago are never dusty. Always as of the last synced day — the period does not change it, so there is no compare. On a SKU row: Yes / No.' },
   { key: 'dcType', label: 'DC % of Type', kind: 'pct', better: 'down',
     tip: 'Share of the row’s end-of-period stock value that is discontinued (Type row: of the whole type; Supplier / SKU row: of its own stock).' },
   { key: 'dcAll', label: 'DC % of All', kind: 'pct', better: 'down',
-    tip: 'The row’s discontinued stock value ÷ ALL discontinued stock value (every type, at the chosen locations), at the end of the period.' },
+    tip: 'The row’s discontinued stock value ÷ ALL discontinued stock value (every type except the Hide group, at the chosen locations), at the end of the period. The Type and Supplier filters don’t change this total.' },
 ];
 
 const MIN_INV_TIP = 'Hides SKUs whose Average Inventory (at cost) in the period is below this amount. '
