@@ -286,6 +286,29 @@ function PrintListBox({ open, fileName, onClose, setError }) {
   );
 }
 
+// Finish asks "Have you printed it?" first (2026-12-10, Hera — the list was
+// once finished before it was printed, and a finished list is gone). Print
+// (primary) opens Print List; Finish finishes. Clicking outside = nothing.
+function FinishBox({ open, busy, text, onPrint, onFinish, onCancel }) {
+  if (!open) return null;
+  return createPortal(
+    <div onClick={() => { if (!busy) onCancel(); }}
+      style={{ position: 'fixed', inset: 0, zIndex: 520, background: 'rgba(0,0,0,0.45)', display: 'flex', justifyContent: 'center', alignItems: 'flex-start', padding: '12vh 12px 0' }}>
+      <div role="dialog" aria-modal="true" aria-label="Have you printed it?" onClick={(e) => e.stopPropagation()}
+        style={{ width: 'min(440px, 100%)', background: '#fff', borderRadius: 12, padding: 16, boxSizing: 'border-box', boxShadow: '0 10px 30px rgba(0,0,0,0.25)' }}>
+        <div style={{ fontSize: 14, fontWeight: 650, marginBottom: 8 }}>Have you printed it?</div>
+        <div style={{ fontSize: 13, color: '#303030', marginBottom: 8 }}>Once shopping is finished, this list is gone and can’t be printed any more.</div>
+        <div style={{ fontSize: 13, color: SUBDUED, marginBottom: 16 }}>{text}</div>
+        <InlineStack align="end" gap="200">
+          <Button onClick={onFinish} loading={busy}>Finish</Button>
+          <Button variant="primary" onClick={onPrint} disabled={busy}>Print</Button>
+        </InlineStack>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
 export function ShoppingList({ setError }) {
   const navigate = useNavigate();
   const [data, setData] = useState(null);
@@ -408,20 +431,29 @@ export function ShoppingList({ setError }) {
               checked moved to the top-right (2026-11-23). */}
         </BlockStack>
       </div>
+      {/* Not Bought? (undo a check). Finish has its own box since 2026-12-10
+          (was this same ConfirmBox titled "Finish Shopping?" with Cancel /
+          Finish; its explanation text is kept in FinishBox). */}
       <ConfirmBox
-        open={!!confirm}
+        open={!!confirm && confirm.kind === 'undo'}
         busy={busy}
-        title={confirm && confirm.kind === 'undo' ? 'Not Bought?' : 'Finish Shopping?'}
-        confirmLabel={confirm && confirm.kind === 'undo' ? 'Undo' : 'Finish'}
+        title="Not Bought?"
+        confirmLabel="Undo"
         onCancel={() => setConfirm(null)}
         onConfirm={doConfirm}
       >
-        {confirm && confirm.kind === 'undo'
-          ? `${confirm.row.name} goes back on the list as not bought.`
-          : (confirm && confirm.all && !data.allBought
-            ? 'Every item on the list is checked as bought with its Qty to Buy. The quantities are added to Inventory and the batch is closed. Its approved requests become Store Supply tasks in the Schedule.'
-            : 'The bought quantities are added to Inventory and the batch is closed. Its approved requests become Store Supply tasks in the Schedule.')}
+        {confirm && confirm.kind === 'undo' ? `${confirm.row.name} goes back on the list as not bought.` : ''}
       </ConfirmBox>
+      <FinishBox
+        open={!!confirm && confirm.kind === 'finish'}
+        busy={busy}
+        onCancel={() => setConfirm(null)}
+        onFinish={doConfirm}
+        onPrint={() => { setConfirm(null); setPrintOpen(true); }}
+        text={confirm && confirm.all && !data.allBought
+          ? 'Every item on the list is checked as bought with its Qty to Buy. The quantities are added to Inventory and the batch is closed. Its approved requests become Store Supply tasks in the Schedule.'
+          : 'The bought quantities are added to Inventory and the batch is closed. Its approved requests become Store Supply tasks in the Schedule.'}
+      />
       <PrintListBox open={printOpen} onClose={() => setPrintOpen(false)} setError={setError}
         fileName={`Shopping-List_${data.to || 'list'}.pdf`} />
     </BlockStack>
