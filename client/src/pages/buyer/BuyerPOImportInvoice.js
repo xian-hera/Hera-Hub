@@ -61,6 +61,28 @@ const MISSING_COST_TOOLTIP = `This line item has no cost — it was left blank i
 // 2026-10-16 (Hera): money shown with thousands separators, e.g. 111,791.63.
 const fmtMoney = (n) => Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+// Adjustment shown under the Subtotal in every status (2026-12-10, Hera — the
+// entered adjustment was only visible in the Pending-only CSV card, so once
+// sent to the store nobody could see it). Before = Σ qty × cost before
+// adjustment; Adjustment = Subtotal − Before (CAD), plus what was entered.
+function AdjustmentLine({ items, subtotalCad, type, value, isUsd }) {
+  if (!type) return null;
+  const before = items.reduce((sum, it) => sum + (Number(it.quantity) || 0) * (Number(it.cost_before_adjustment) || 0), 0);
+  const delta = subtotalCad - before;
+  const sign = (n) => (n < 0 ? '\u2212' : '+');
+  const v = Number(value);
+  const entered = type === 'percentage'
+    ? ` (${sign(v)}${Math.abs(v)}%)`
+    : (isUsd ? ` (${sign(v)}USD$${fmtMoney(Math.abs(v))} entered)` : '');
+  return (
+    <InlineStack align="end">
+      <Text variant="bodySm" tone="subdued" as="span">
+        Before adjustment CAD${fmtMoney(before)}{'\u00A0\u00A0\u00A0'}Adjustment {sign(delta)}CAD${fmtMoney(Math.abs(delta))}{entered}
+      </Text>
+    </InlineStack>
+  );
+}
+
 const EFFECTIVE_COST_TOOLTIP_USD = `actual cost = invoice cost + adjustment + unit discount + converted to CAD`;
 const EFFECTIVE_COST_TOOLTIP_CAD = `actual cost = invoice cost + adjustment + unit discount`;
 
@@ -210,6 +232,8 @@ function BuyerPOImportInvoice() {
   const [csvNotices, setCsvNotices] = useState([]);
   const [adjustmentDraft, setAdjustmentDraft] = useState('');
   const [adjustmentSaved, setAdjustmentSaved] = useState(null);
+  // The adjustment the server last applied (shown under the Subtotal, 2026-12-10)
+  const [appliedAdjustment, setAppliedAdjustment] = useState(null); // { type, value } | null
 
   // Card 4 / result
   const [items, setItems] = useState([]);
@@ -309,6 +333,7 @@ function BuyerPOImportInvoice() {
         ? (inv.adjustment_type === 'percentage' ? `${inv.adjustment_value}%` : `${inv.adjustment_value}`)
         : null
     );
+    setAppliedAdjustment(inv.adjustment_type ? { type: inv.adjustment_type, value: inv.adjustment_value } : null);
     setIsPromotional(inv.is_promotional);
     setInvoiceDateState(inv.invoice_date ? String(inv.invoice_date).slice(0, 10) : '');
     setStatus(inv.status || 'pending');
@@ -740,6 +765,7 @@ function BuyerPOImportInvoice() {
       setExcludedSkus(data.excludedSkus || []);
       setPoNumber(data.invoice.po_number);
       setStatus(data.invoice.status || 'pending');
+      setAppliedAdjustment(data.invoice.adjustment_type ? { type: data.invoice.adjustment_type, value: data.invoice.adjustment_value } : null); // 2026-12-10
       if (!invoiceId) {
         setInvoiceId(data.invoice.id);
         navigate(`/buyer/po-receiving/pending/${data.invoice.id}`, { replace: true });
@@ -1734,6 +1760,8 @@ function BuyerPOImportInvoice() {
                       <span style={{ fontWeight: 700 }}>CAD${fmtMoney(subtotalCad)}</span>
                     </Text>
                   </InlineStack>
+                  <AdjustmentLine items={items} subtotalCad={subtotalCad} isUsd={isUsdSupplier}
+                    type={appliedAdjustment && appliedAdjustment.type} value={appliedAdjustment && appliedAdjustment.value} />
                   {/* Store line-item notes (2026-10-22): hover a row with a note → its text. */}
                   <LineNoteHover>
                   <div style={{ overflowX: 'auto' }}>

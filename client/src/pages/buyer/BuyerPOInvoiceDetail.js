@@ -10,6 +10,28 @@ import { LineNoteIcon, LineNoteHover } from '../shared/lineNote';
 // 2026-10-16 (Hera): money shown with thousands separators, e.g. 111,791.63.
 const fmtMoney = (n) => Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+// Adjustment shown under the Subtotal in every status (2026-12-10, Hera — the
+// entered adjustment was only visible in the Pending-only CSV card, so once
+// sent to the store nobody could see it). Before = Σ qty × cost before
+// adjustment; Adjustment = Subtotal − Before (CAD), plus what was entered.
+function AdjustmentLine({ items, subtotalCad, type, value, isUsd }) {
+  if (!type) return null;
+  const before = items.reduce((sum, it) => sum + (Number(it.quantity) || 0) * (Number(it.cost_before_adjustment) || 0), 0);
+  const delta = subtotalCad - before;
+  const sign = (n) => (n < 0 ? '\u2212' : '+');
+  const v = Number(value);
+  const entered = type === 'percentage'
+    ? ` (${sign(v)}${Math.abs(v)}%)`
+    : (isUsd ? ` (${sign(v)}USD$${fmtMoney(Math.abs(v))} entered)` : '');
+  return (
+    <InlineStack align="end">
+      <Text variant="bodySm" tone="subdued" as="span">
+        Before adjustment CAD${fmtMoney(before)}{'\u00A0\u00A0\u00A0'}Adjustment {sign(delta)}CAD${fmtMoney(Math.abs(delta))}{entered}
+      </Text>
+    </InlineStack>
+  );
+}
+
 const EFFECTIVE_COST_TOOLTIP_USD = `actual cost = invoice cost + adjustment + unit discount + converted to CAD`;
 const EFFECTIVE_COST_TOOLTIP_CAD = `actual cost = invoice cost + adjustment + unit discount`;
 
@@ -298,6 +320,8 @@ function BuyerPOInvoiceDetail() {
                     <span style={{ fontWeight: 700 }}>CAD${fmtMoney(subtotalCad)}</span>
                   </Text>
                 </InlineStack>
+                <AdjustmentLine items={items} subtotalCad={subtotalCad} isUsd={isUsdSupplier}
+                  type={invoice.adjustment_type} value={invoice.adjustment_value} />
                 {/* Store line-item notes (2026-10-22): hover a row with a note → its text. */}
                 <LineNoteHover>
                 <div style={{ overflowX: 'auto' }}>
