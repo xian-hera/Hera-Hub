@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Page, Card, BlockStack, InlineStack, Button, Banner, Text, Modal, TextField } from '@shopify/polaris';
 import { canDeposit } from './CashTable';
 import { DayList } from './CashDays'; // day blocks, 2026-11-27
-import { api, SingleSelect, CollectDateRange, FilterPills, lastDays, currentVisit, isRangeReady, notReadyText, dateParts } from './cashShared';
+import { api, SingleSelect, CollectDateRange, FilterPills, COLLECT_PILLS, currentVisit, isRangeReady, notReadyText, dateParts, addDays, fmtMoney, shortDate } from './cashShared';
 
 // Cash Payments › Collect (2026-11-19, Hera — claude/CASH_PAYMENTS_SPEC.md;
 // drawer-based since 2026-11-20).
@@ -17,6 +17,15 @@ import { api, SingleSelect, CollectDateRange, FilterPills, lastDays, currentVisi
 // StoreCounted, the day totals, Counted and Receipted typed by finance. Status
 // Pending / Collected / Deposited; pills All · Pending · Collected · Diffs ·
 // Deposited · Not deposited. Only Collected days can be ticked for a deposit.
+// 2026-12-10 (Hera — claude/CASH_PAYMENTS_COLLECT_NOT_DEPOSITED.md):
+//   - Collect only ever shows days NOT deposited yet (pills Deposited / Not
+//     deposited removed). The page loads every not-deposited day of the
+//     location, then keeps the ones in the date range.
+//   - Date range: Last 7 days (= the 7 calendar days from the earliest day
+//     not deposited yet, so it moves on by itself after each deposit) or
+//     Choose range. Last 30 days removed.
+//   - "Current total" box at the left, sticky: StoreCounted and Counted
+//     summed over the days in the range (Counted follows every saved entry).
 
 // Kept for the visit so going to Audit and back doesn't reset the filters.
 let memo = null; // { location, range, filter }
@@ -27,7 +36,8 @@ export default function CashCollect({ settings, locations }) {
   if (memo && memo.visit !== currentVisit()) memo = null; // new visit → default filters
   const ready = isRangeReady(settings);
   const [location, setLocation] = useState(() => (memo && locations.includes(memo.location) ? memo.location : null));
-  const [range, setRange] = useState(() => (memo && memo.range) || (ready ? { preset: 7, ...lastDays(7, settings) } : null));
+  // { preset: 7 } (from / to worked out below) or { preset: 'custom', from, to }
+  const [range, setRange] = useState(() => (memo && memo.range) || (ready ? { preset: 7 } : null));
   const [filter, setFilter] = useState(() => (memo && memo.filter) || 'pending');
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -46,30 +56,41 @@ export default function CashCollect({ settings, locations }) {
   useEffect(() => { setSticky(new Set()); }, [location, range, filter]);
   useEffect(() => { setSelected(new Set()); }, [location, range]);
 
+  // Every not-deposited day of the location (2026-12-10); the range is applied below.
   const load = useCallback(async () => {
-    if (!location || !range) { setRows([]); return; }
+    if (!location || !ready) { setRows([]); return; }
     setLoading(true); setError('');
     try {
-      const q = new URLSearchParams({ locations: location, from: range.from, to: range.to, filter: 'all', sort: 'asc', pageSize: '0' });
+      const q = new URLSearchParams({ locations: location, from: settings.rangeStart, to: settings.yesterday, filter: 'notdeposited', sort: 'asc', pageSize: '0' });
       const d = await api('GET', `/rows?${q}`);
       setRows(d.rows || []);
       setFetching(!!d.fetching);
     } catch (e) { setError(e.message); } finally { setLoading(false); }
-  }, [location, range]);
+  }, [location, ready, settings.rangeStart, settings.yesterday]);
   useEffect(() => { load(); }, [load]);
 
-  const counts = useMemo(() => {
+  // The range shown: Last 7 days = earliest not-deposited day + 6 days.
+  const earliest = rows.length ? rows.reduce((m, r) => (r.date < m ? r.date : m), rows[0].date) : null;
+  const win = !range ? null
+    : range.preset === 'custom' ? { from: range.from, to: range.to }
+      : (earliest ? { from: earliest, to: addDays(earliest, 6) } : null);
+  const inRange = win ? rows.filter(r => !r.flags.deposited && r.date >= win.from && r.date <= win.to) : [];
+  const shownRange = range && range.preset !== 'custom' ? { ...range, ...(win || {}) } : range;
+
+  const counts = (() => { // plain: inRange is rebuilt every render
     const c = { ...EMPTY_COUNTS };
-    for (const r of rows) {
+    for (const r of inRange) {
       c.all += 1;
       for (const k of Object.keys(r.flags)) if (r.flags[k]) c[k] = (c[k] || 0) + 1;
     }
     return c;
-  }, [rows]);
+  })();
   const keyOf = (r) => `${r.location}|${r.date}`;
-  const shown = filter === 'all' ? rows : rows.filter(r => r.flags[filter] || sticky.has(keyOf(r)));
+  // A filter of an earlier visit that no longer has a pill (Deposited / Not deposited) → All.
+  const pill = COLLECT_PILLS.some(p => p.id === filter) ? filter : 'all';
+  const shown = pill === 'all' ? inRange : inRange.filter(r => r.flags[pill] || sticky.has(keyOf(r)));
   // Ticked days that can still be deposited (a day that became Pending again drops out).
-  const toDeposit = rows.filter(r => selected.has(keyOf(r)) && canDeposit(r));
+  const toDeposit = inRange.filter(r => selected.has(keyOf(r)) && canDeposit(r));
 
   const replaceRow = (row) => {
     setRows(list => list.map(r => (keyOf(r) === keyOf(row) ? row : r)));
@@ -116,10 +137,35 @@ export default function CashCollect({ settings, locations }) {
   }
 
   const total = (k) => toDeposit.reduce((a, r) => a + (r[k] || 0), 0);
+  // Current total box (2026-12-10): every day in the range, whatever the pill.
+  const rangeTotal = (k) => inRange.reduce((a, r) => a + (r[k] || 0), 0);
+  const countedDays = inRange.filter(r => r.counted !== null && r.counted !== undefined).length;
+  const year = Number(settings.today.slice(0, 4));
+  const totalBox = location && inRange.length > 0 ? (
+    <div style={{ background: '#fff', border: '1px solid #c9cccf', borderRadius: 12, padding: '10px 14px', fontSize: 13, boxSizing: 'border-box' }}>
+      <div style={{ color: '#616161', paddingBottom: 6, borderBottom: '1px solid #e3e3e3' }}>Current total</div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '8px 0', borderBottom: '1px solid #e3e3e3' }}>
+        <span>StoreCounted</span><span style={{ fontWeight: 650 }}>{fmtMoney(rangeTotal('storeCounted'))}</span>
+      </div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '8px 0 4px' }}>
+        <span>Counted</span><span style={{ fontWeight: 650 }}>{fmtMoney(rangeTotal('counted'))}</span>
+      </div>
+      <div style={{ color: '#8a8a8a', fontSize: 12 }}>
+        {`${inRange.length} day(s), ${shortDate(win.from, year)} – ${shortDate(win.to, year)} · Counted ${countedDays}/${inRange.length}`}
+      </div>
+    </div>
+  ) : null;
   const money = (c) => `${c < 0 ? '-' : ''}${(Math.abs(c) / 100).toFixed(2)}`;
 
   return (
     <Page>
+      <style>{`
+        .cc-total-inline { display: none; }
+        @media (max-width: 1499px) {
+          .cc-total-side { display: none; }
+          .cc-total-inline { display: block; max-width: 320px; }
+        }
+      `}</style>
       <BlockStack gap="400">
         {error && <Banner tone="critical" onDismiss={() => setError('')}>{error}</Banner>}
         {info && <Banner tone="success" onDismiss={() => setInfo('')}>{info}</Banner>}
@@ -134,18 +180,29 @@ export default function CashCollect({ settings, locations }) {
               value={location}
               onChange={setLocation}
             />
-            <CollectDateRange settings={settings} value={range} onChange={setRange} />
+            <CollectDateRange settings={settings} value={shownRange} onChange={(r) => setRange(r.preset === 'custom' ? r : { preset: r.preset })} />
           </InlineStack>
         </Card>
+
+        {/* Narrow screens: the Current total box sits here, in the flow. */}
+        {totalBox && <div className="cc-total-inline">{totalBox}</div>}
 
         {!location ? (
           <Card><Text tone="subdued">Choose a location to start.</Text></Card>
         ) : (
+          <div style={{ position: 'relative' }}>
+          {/* Wide screens: the box hangs in the margin left of the list and
+              stays at the top while the days scroll (2026-12-10, Hera). */}
+          {totalBox && (
+            <div className="cc-total-side" style={{ position: 'absolute', top: 0, bottom: 0, right: '100%', marginRight: 16, width: 220 }}>
+              <div style={{ position: 'sticky', top: 16 }}>{totalBox}</div>
+            </div>
+          )}
           <Card padding="0">
             <BlockStack gap="200">
               <div style={{ padding: '16px 16px 4px' }}>
                 <InlineStack align="space-between" blockAlign="center" gap="300" wrap>
-                  <FilterPills counts={counts} value={filter} onChange={setFilter} />
+                  <FilterPills pills={COLLECT_PILLS} counts={counts} value={pill} onChange={setFilter} />
                   <Button variant="primary" onClick={() => setConfirmDeposit(true)} disabled={loading || toDeposit.length === 0}>
                     {toDeposit.length ? `Make Deposit (${toDeposit.length})` : 'Make Deposit'}
                   </Button>
@@ -163,12 +220,13 @@ export default function CashCollect({ settings, locations }) {
                     onSelect={setSelected}
                     onSaveAmount={saveAmount}
                     onSaveNote={saveNote}
-                    emptyText={rows.length === 0 ? 'No days in this range yet.' : 'No days with this status.'}
+                    emptyText={rows.length === 0 ? 'Every day is deposited.' : inRange.length === 0 ? 'No days to deposit in this range.' : 'No days with this status.'}
                   />
                 )}
               <div style={{ height: 8 }} />
             </BlockStack>
           </Card>
+          </div>
         )}
       </BlockStack>
 

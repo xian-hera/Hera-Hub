@@ -284,9 +284,11 @@ export function CollectDateRange({ settings, value, onChange }) {
   const [menu, setMenu] = useState(false);
   const [calendar, setCalendar] = useState(false);
   const year = Number(settings.today.slice(0, 4));
+  // Collect › Last 7 days (2026-12-10, Hera) = the 7 days from the earliest
+  // day not deposited yet; CashCollect works out from / to (shown when known).
   const text = value.preset === 'custom'
     ? `${shortDate(value.from, year)} – ${shortDate(value.to, year)}`
-    : `Last ${value.preset} days`;
+    : `Last ${value.preset} days${value.from && value.to ? ` (${shortDate(value.from, year)} – ${shortDate(value.to, year)})` : ''}`;
   const pick = (preset) => {
     setMenu(false);
     if (preset === 'custom') { setCalendar(true); return; }
@@ -304,7 +306,8 @@ export function CollectDateRange({ settings, value, onChange }) {
         preferredAlignment="left" autofocusTarget="none">
         {menu && (
           <div style={{ minWidth: 200, padding: '4px 0' }}>
-            {[{ v: 7, l: 'Last 7 days' }, { v: 30, l: 'Last 30 days' }, { v: 'custom', l: 'Choose range' }].map(o => (
+            {/* "Last 30 days" removed 2026-12-10 (Hera): Last 7 days + Choose range only. */}
+            {[{ v: 7, l: 'Last 7 days' }, { v: 'custom', l: 'Choose range' }].map(o => (
               <div key={o.v} onClick={() => pick(o.v)}
                 style={{ padding: '10px 12px', cursor: 'pointer', fontSize: 14, background: value.preset === o.v ? '#f1f8f5' : 'white', fontWeight: value.preset === o.v ? 600 : 400 }}>
                 {o.l}
@@ -351,6 +354,9 @@ export const PILLS = [
   { id: 'deposited', label: 'Deposited' },
   { id: 'notdeposited', label: 'Not deposited' },
 ];
+// Collect shows not-deposited days only (2026-12-10, Hera), so its pills
+// leave out Deposited / Not deposited.
+export const COLLECT_PILLS = PILLS.filter(p => p.id !== 'deposited' && p.id !== 'notdeposited');
 // Audit › Discrepancy (2026-11-27).
 export const AUDIT_PILLS = [
   { id: 'dall', label: 'All' },
