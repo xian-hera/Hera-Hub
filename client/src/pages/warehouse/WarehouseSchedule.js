@@ -746,7 +746,28 @@ function WarehouseSchedule() {
   const lastPt = useRef({ x: 0, y: 0 });
   // Can this card be picked up? Not: cards that went out with Go!, cards on
   // a past day that were not tracked back.
-  const canDrag = (t) => !!t && !t.gone && (!lockedWhere[t.id] || !!t.trackedBack);
+  // frozen (2026-12-11, was gone): today's cards up to the truck's stop
+  const canDrag = (t) => !!t && !t.frozen && (!lockedWhere[t.id] || !!t.trackedBack);
+
+  // Today's frozen part (2026-12-11, Hera — claude/WH_SCHEDULE_FROZEN_BY_TRUCK.md):
+  // the stops up to the truck's stop stay at the start of their half-day, in
+  // the same order — anything dropped / added / moved before them ends up
+  // right after them. Truck in the afternoon → today's morning takes nothing.
+  const fz = data && data.frozenToday;
+  const pinFrozen = (next) => {
+    if (!fz) return next;
+    const out = { ...next };
+    [['AM', fz.am], ['PM', fz.pm]].forEach(([half, ids]) => {
+      if (!ids.length) return;
+      const k = slotKey(data.today, half);
+      const set = new Set(ids);
+      out[k] = [...ids, ...(out[k] || []).filter(id => !set.has(id))];
+    });
+    return out;
+  };
+  const amClosedMsg = "The truck is already in the afternoon — nothing more can go into today's morning.";
+  const intoClosedAm = (key, ids) => !!fz && fz.amClosed && key === slotKey(data.today, 'AM')
+    && ids.some(id => !((slots[key] || []).includes(id)));
   const toggleSafe = (id) => { if (suppressClick.current) return; toggle(id); };
 
   const targetAt = (x, y, d) => {
@@ -858,12 +879,13 @@ function WarehouseSchedule() {
     if (date === data.today && data.goneToday && d.ids.some(id => !(where[id] && where[id].key.startsWith(`${date}|`)))) {
       if (!window.confirm(`Today's trucks have already gone (Go!).\n\nAdd ${nTxt} to ${label} anyway?`)) return;
     }
+    if (intoClosedAm(t.key, d.ids)) { setError(amClosedMsg); return; }
     const next = {};
     Object.entries(slotsRef.current).forEach(([k, list]) => { next[k] = list.filter(id => !d.ids.includes(id)); });
     const list = next[t.key] || [];
     const at = Math.min(t.index, list.length);
     next[t.key] = [...list.slice(0, at), ...d.ids, ...list.slice(at)];
-    setSlots(next);
+    setSlots(pinFrozen(next));
     setSel(prev => prev.filter(id => !d.ids.includes(id)));
     showToast(`${nTxt} moved to ${label}`);
   };
@@ -872,10 +894,11 @@ function WarehouseSchedule() {
   const place = (key, label) => {
     if (sel.length === 0) return;
     const ids = sel.filter(id => byId[id] && !lockedWhere[id]);
+    if (intoClosedAm(key, ids)) { setError(amClosedMsg); return; }
     const next = {};
     Object.entries(slots).forEach(([k, list]) => { next[k] = list.filter(id => !ids.includes(id)); });
     next[key] = [...(next[key] || []), ...ids];
-    setSlots(next);
+    setSlots(pinFrozen(next));
     setSel([]);
     showToast(`${ids.length === 1 ? '1 task' : `${ids.length} tasks`} added to ${label}`);
   };
@@ -911,7 +934,7 @@ function WarehouseSchedule() {
     const i = singleScheduled.index; const j = i + dir;
     if (j < 0 || j >= list.length) return;
     [list[i], list[j]] = [list[j], list[i]];
-    setSlots({ ...slots, [singleScheduled.key]: list });
+    setSlots(pinFrozen({ ...slots, [singleScheduled.key]: list }));
   };
 
   // Draft-unschedule what is on editable days; tracked-back tasks on locked
@@ -1136,8 +1159,9 @@ function WarehouseSchedule() {
         // no order number on calendar cards (2026-10-22, Hera) — TaskCard
         // still supports `order` if it is ever wanted back
         selected={sel.includes(id)}
-        // gone = went out with Go! → fixed (2026-10-23)
-        locked={(isLockedDay && !t.trackedBack) || t.gone}
+        // gone = went out with Go! → fixed (2026-10-23); since 2026-12-11
+        // only the frozen part (up to the truck's stop) is fixed
+        locked={(isLockedDay && !t.trackedBack) || t.frozen}
         draggable={canDrag(t)}
         onPress={onPress}
         ghost={!!drag && drag.ids.includes(id)}

@@ -444,6 +444,9 @@ async function loadSchedule(db, view = 'current') {
     getSetting(db, 'wh_schedule_version', 0),
   ]);
   const mappedTags = new Set(tagRes.rows.map(r => r.tag));
+  // Frozen by the truck (2026-12-11): current view only.
+  const frozen = past ? null : await frozenToday(today);
+  const frozenIds = new Set(frozen ? [...frozen.am, ...frozen.pm] : []);
   const supplyLines = await SS.supplyTaskLines(db, rowsRes.rows.filter(w => w.kind === 'supply').map(w => w.id));
   const tasks = rowsRes.rows.map(w => {
     const base = {
@@ -453,7 +456,10 @@ async function loadSchedule(db, view = 'current') {
       half: w.sched_half,
       pos: w.sched_pos,
       trackedBack: !!w.tracked_back,
-      gone: !!w.gone_at, // went out with a Go! (2026-10-23) — fixed
+      gone: !!w.gone_at, // went out with a Go! (2026-10-23)
+      // frozen (2026-12-11): at or before the truck's stop today → can't be
+      // selected, moved or removed (replaces "every gone card is fixed")
+      frozen: frozenIds.has(w.id),
       createdAt: w.created_at,
     };
     if (w.kind === 'po') {
@@ -511,7 +517,7 @@ async function loadSchedule(db, view = 'current') {
       to: w.to_location || '',
     };
   });
-  return { view: past ? 'past' : 'current', today, days, lockedDays, goneToday, version: Number(versionVal) || 0, tasks };
+  return { view: past ? 'past' : 'current', today, days, lockedDays, goneToday, version: Number(versionVal) || 0, tasks, frozenToday: frozen };
 }
 
 // POST /api/warehouse/sync → { transfersAdded, transfersRestored, posAdded }
@@ -571,6 +577,7 @@ router.put('/schedule', async (req, res) => {
   // Today stays editable after Go! (2026-10-23, Hera): cards that went out
   // (gone) must stay on today, in the same half-day and the same order among
   // themselves; new cards may be added anywhere around them.
+  // 2026-12-11: narrowed to the frozen part up to the truck's stop (below).
   const allowed = new Set(businessWindow(today));
   const placements = []; // { id, date, half, pos }
   const seen = new Set();
@@ -594,19 +601,23 @@ router.put('/schedule', async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Someone else saved the schedule in the meantime. Reload the page and make your changes again.' });
     }
-    const gone = await client.query(
-      `SELECT id, sched_half FROM wh_tasks
-        WHERE removed_at IS NULL AND gone_at IS NOT NULL AND sched_date = $1::date
-        ORDER BY CASE sched_half WHEN 'AM' THEN 0 ELSE 1 END, sched_pos, id`,
-      [today]
-    );
-    for (const half of ['AM', 'PM']) {
-      const want = gone.rows.filter(r => r.sched_half === half).map(r => r.id);
-      const goneSet = new Set(want);
-      const got = placements.filter(p => p.date === today && p.half === half && goneSet.has(p.id)).map(p => p.id);
-      if (want.join(',') !== got.join(',')) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ error: "Tasks that already went out with Go! can't be moved or removed. Reload the page." });
+    // 2026-12-11 (Hera): was "every card that went out with Go! stays on
+    // today, same half-day, same order". Now only the frozen part (stops up
+    // to the truck's stop, see frozenToday) is fixed: it must stay the start
+    // of its half-day, in the same order, with nothing put before it; when the
+    // truck is in the afternoon, today's morning takes nothing new. Cards
+    // after it — gone ones too — can be moved, removed or added to.
+    const frozen = await frozenToday(today);
+    if (frozen) {
+      for (const half of ['AM', 'PM']) {
+        const want = half === 'AM' ? frozen.am : frozen.pm;
+        const got = placements.filter(p => p.date === today && p.half === half).map(p => p.id);
+        const okPrefix = want.every((id, i) => got[i] === id);
+        const okAm = !(half === 'AM' && frozen.amClosed && got.length !== want.length);
+        if (!okPrefix || !okAm) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: "The truck has already done (or is at) those stops: today's tasks up to the truck's stop can't be moved or removed, and nothing can be put before them. Reload the page." });
+        }
       }
     }
     const ids = placements.map(p => p.id);
@@ -1378,6 +1389,36 @@ function truckStopKey(stops) {
   stops.forEach((st, i) => { if (st.doneAt && st.doneAt > lastAt) { lastAt = st.doneAt; last = i; } });
   const next = (last >= 0 && stops.slice(last + 1).find(st => !stopIsDone(st))) || stops.find(st => !stopIsDone(st));
   return next ? next.key : null;
+}
+
+// Today's frozen part (2026-12-11, Hera — claude/WH_SCHEDULE_FROZEN_BY_TRUCK.md).
+// Once today's trucks left (Go!) or a stop was marked on Delivery, the stops
+// up to the truck's stop (the one it is at / heading to) — and any stop done
+// later in the order — can't change, and nothing can be put before them.
+// The frozen part is the PREFIX of today's order (AM then PM) up to the last
+// card of those stops. Everything after it (cards that went out with Go!
+// too) can be moved, removed or added to. Before Go! and before any stop is
+// marked → null (nothing frozen).
+// → { am: [ids], pm: [ids], amClosed } — amClosed: the truck is in the
+//    afternoon, so nothing more can go into today's morning.
+async function frozenToday(today = torontoToday()) {
+  const rows = await loadDeliveryRows(today);
+  const anyMarked = rows.some(w => w.delivered_at || w.picked_at);
+  if (!anyMarked && !(await isGoneToday(pool, today))) return null;
+  const stops = buildStops(rows, await loadOnlinePickups(today));
+  if (!stops.length) return { am: [], pm: [], amClosed: false };
+  const tk = truckStopKey(stops);
+  let b = tk ? stops.findIndex(st => st.key === tk) : stops.length - 1; // all done → everything
+  stops.forEach((st, i) => { if (i > b && stopIsDone(st)) b = i; });
+  const ids = new Set(stops.slice(0, b + 1).flatMap(st => st.taskIds));
+  let last = -1;
+  rows.forEach((w, i) => { if (ids.has(w.id)) last = i; }); // rows are in day order
+  const prefix = rows.slice(0, last + 1);
+  return {
+    am: prefix.filter(w => w.sched_half === 'AM').map(w => w.id),
+    pm: prefix.filter(w => w.sched_half === 'PM').map(w => w.id),
+    amClosed: stops[b].half === 'PM',
+  };
 }
 
 // GET /api/warehouse/delivery → { today, stops: [...] }
