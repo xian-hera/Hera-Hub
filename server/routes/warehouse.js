@@ -470,6 +470,7 @@ async function loadSchedule(db, view = 'current') {
         splitNo: w.split_no,
         hasChildren: w.has_children,
         number: `${w.po_number || ''}${w.split_no ? `-${w.split_no}` : ''}`,
+        poNumber: w.po_number || '', // the PO's own number, without the split suffix (Unsplit, 2026-12-14)
         supplier: w.supplier_name || '',
         from: HQ,
         to: w.po_location || w.to_location || '',
@@ -895,6 +896,13 @@ async function descendantIds(client, id) {
 router.post('/tasks/delete', async (req, res) => {
   const ids = toIdList(req.body && req.body.ids);
   if (ids.length === 0) return res.status(400).json({ error: 'Nothing selected' });
+  // 2026-12-14 (Hera): only Custom tasks can be deleted. PO / Transfer /
+  // Store Supply / Online cards are refused here, so their branches below
+  // are no longer reached (kept for reference / if this is ever reopened).
+  const nonCustom = await pool.query(
+    `SELECT COUNT(*)::int AS n FROM wh_tasks WHERE id = ANY($1) AND removed_at IS NULL AND kind <> 'custom'`, [ids]
+  );
+  if (nonCustom.rows[0].n > 0) return res.status(400).json({ error: 'Only Custom tasks can be deleted.' });
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -1034,6 +1042,57 @@ router.post('/tasks/:id/split', async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     if (e.status) return res.status(e.status).json({ error: e.message });
     console.error('POST /api/warehouse/tasks/:id/split error:', e);
+    res.status(500).json({ error: e.message });
+  } finally {
+    client.release();
+  }
+});
+
+// POST /api/warehouse/tasks/:id/unsplit (2026-12-14, Hera) — on any card of
+// a split PO (the original or any split, at any level): every split of that
+// PO is removed and the original gets the whole P / B qty back, with its
+// plain number again. The original keeps its own place on the Schedule; the
+// splits' places go away. Saved immediately.
+// Refused when a card of that PO already went out (Go!), was delivered, or
+// sits on a past day — the truck already handled it.
+router.post('/tasks/:id/unsplit', async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad id' });
+  const today = torontoToday();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const tr = await client.query(`SELECT po_invoice_id FROM wh_tasks WHERE id = $1 AND removed_at IS NULL AND kind = 'po'`, [id]);
+    if (tr.rows.length === 0) throw Object.assign(new Error('PO task not found.'), { status: 404 });
+    const fam = (await client.query(
+      `SELECT *, to_char(sched_date, 'YYYY-MM-DD') AS sday FROM wh_tasks
+        WHERE kind = 'po' AND po_invoice_id = $1 AND removed_at IS NULL
+        ORDER BY parent_task_id IS NULL DESC, id FOR UPDATE`,
+      [tr.rows[0].po_invoice_id]
+    )).rows;
+    const root = fam.find(w => w.parent_task_id === null);
+    const splits = fam.filter(w => w.parent_task_id !== null);
+    if (!root || splits.length === 0) throw Object.assign(new Error('This PO task is not split.'), { status: 400 });
+    // sday = text, so the server's time zone can't shift the day
+    const busyCard = fam.find(w => w.gone_at || w.delivered_at || (w.sday && w.sday < today));
+    if (busyCard) {
+      throw Object.assign(new Error('A part of this PO already went out with the truck (or is on a past day), so it can’t be unsplit.'), { status: 400 });
+    }
+    const back = splits.reduce((a, w) => a + (Number(w.pb_count) || 0), 0);
+    await client.query('DELETE FROM wh_tasks WHERE id = ANY($1)', [splits.map(w => w.id)]);
+    await client.query(
+      `UPDATE wh_tasks SET pb_count = COALESCE(pb_count, 0) + $2, split_no = NULL, split_counter = 0, updated_at = NOW() WHERE id = $1`,
+      [root.id, back]
+    );
+    // No schedule version bump — same as Split / Delete (the page reloads
+    // with its draft kept, minus the removed cards).
+    await client.query('COMMIT');
+    await require('./onlineTransfers').checkOnlineAnchors(); // a stop may be gone → Fulfiller re-assigns
+    res.json({ id: root.id, removed: splits.length, pbCount: (Number(root.pb_count) || 0) + back });
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    if (e.status) return res.status(e.status).json({ error: e.message });
+    console.error('POST /api/warehouse/tasks/:id/unsplit error:', e);
     res.status(500).json({ error: e.message });
   } finally {
     client.release();

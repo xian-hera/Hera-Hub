@@ -61,6 +61,32 @@ const MISSING_COST_TOOLTIP = `This line item has no cost — it was left blank i
 // 2026-10-16 (Hera): money shown with thousands separators, e.g. 111,791.63.
 const fmtMoney = (n) => Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+// PB qty text "19 B" / "3 P" → { qty: '19', mode: 'B' } (2026-12-14).
+const parsePbText = (t) => { const m = /^\s*(\d+)\s*([PB])\s*$/i.exec(String(t || '')); return m ? { qty: m[1], mode: m[2].toUpperCase() } : null; };
+const pbInfoOf = (inv) => ({
+  by: inv.pb_qty || null,
+  received: !!inv.wh_received_at,
+  whSet: !!inv.pb_qty_wh_set,
+  wh: inv.pb_qty_received || null,
+});
+// Info strip field: small grey label over the value (2026-12-14, Hera).
+const INFO_LABEL = { fontSize: 13, color: '#6d7175', lineHeight: '20px', marginBottom: 2, whiteSpace: 'nowrap' };
+const INFO_VALUE = { fontSize: 14, color: '#303030', lineHeight: '24px', minHeight: 24, display: 'flex', alignItems: 'center', gap: 10, whiteSpace: 'nowrap' };
+function InfoField({ label, children, style }) {
+  return (
+    <div style={{ minWidth: 0, ...style }}>
+      <div style={INFO_LABEL}>{label}</div>
+      <div style={INFO_VALUE}>{children}</div>
+    </div>
+  );
+}
+const LinkBtn = ({ onClick, children, disabled }) => (
+  <button type="button" onClick={onClick} disabled={disabled}
+    style={{ border: 'none', background: 'none', padding: 0, font: 'inherit', fontSize: 14, color: disabled ? '#8a8a8a' : '#005bd3', cursor: disabled ? 'default' : 'pointer' }}>
+    {children}
+  </button>
+);
+
 // Adjustment shown under the Subtotal in every status (2026-12-10, Hera — the
 // entered adjustment was only visible in the Pending-only CSV card, so once
 // sent to the store nobody could see it). Before = Σ qty × cost before
@@ -136,7 +162,8 @@ function BuyerPOImportInvoice() {
   const [invoiceId, setInvoiceId] = useState(invoiceIdParam ? Number(invoiceIdParam) : null);
   const [loading, setLoading] = useState(!!invoiceIdParam);
   // DD pills + grey PB pill next to the status pill (2026-10-21, Hera — claude/SCHEDULER_FEATURE_SPEC.md §7).
-  const dd = useDD({ poIds: invoiceId ? [invoiceId] : [] });
+  const [ddRefresh, setDdRefresh] = useState(0); // refetch the header pills after a PB qty edit (2026-12-14)
+  const dd = useDD({ poIds: invoiceId ? [invoiceId] : [], refresh: ddRefresh });
   // Back (top-left), 2026-09-29 Hera: an existing invoice opened from
   // Purchase Order List (URL /pending/:invoiceId) goes back to that list (and so does Discard, 2026-09-29); the
   // "Create New Purchase Order" wizard (/import) still goes back to Purchase
@@ -185,6 +212,12 @@ function BuyerPOImportInvoice() {
   // not shown again after the invoice exists.
   const [pbMode, setPbMode] = useState('P');
   const [pbQty, setPbQty] = useState('');
+  // PB qty in the info strip after the PO exists (2026-12-14, Hera —
+  // claude/PO_INFO_STRIP_PB_QTY.md): Purchasing can add / edit it until WH
+  // received the PO. pbInfo = the invoice's own fields; pbEdit = the open editor.
+  const [pbInfo, setPbInfo] = useState({ by: null, received: false, whSet: false, wh: null });
+  const [pbEdit, setPbEdit] = useState(null); // { mode: 'P' | 'B', qty: '' } while editing
+  const [savingPb, setSavingPb] = useState(false);
   const [savingDate, setSavingDate] = useState(false);
 
   // Card 2 (supplier / location)
@@ -334,6 +367,7 @@ function BuyerPOImportInvoice() {
         : null
     );
     setAppliedAdjustment(inv.adjustment_type ? { type: inv.adjustment_type, value: inv.adjustment_value } : null);
+    setPbInfo(pbInfoOf(inv)); // 2026-12-14
     setIsPromotional(inv.is_promotional);
     setInvoiceDateState(inv.invoice_date ? String(inv.invoice_date).slice(0, 10) : '');
     setStatus(inv.status || 'pending');
@@ -531,6 +565,29 @@ function BuyerPOImportInvoice() {
   const handleConfirm = () => {
     if (!supplierId || !location) return;
     setConfirmed(true);
+  };
+
+  // PB qty add / edit in the info strip (2026-12-14). Empty qty clears it.
+  const savePb = async () => {
+    if (!pbEdit || !invoiceId) return;
+    setSavingPb(true);
+    setError('');
+    try {
+      const res = await fetch(`/api/po-invoices/pending/${invoiceId}/pb`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: pbEdit.mode, qty: pbEdit.qty }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not save the P / B qty');
+      setPbInfo(pbInfoOf(data));
+      setPbEdit(null);
+      setDdRefresh(n => n + 1);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSavingPb(false);
+    }
   };
 
   const saveSupplierFxRate = async () => {
@@ -765,6 +822,7 @@ function BuyerPOImportInvoice() {
       setExcludedSkus(data.excludedSkus || []);
       setPoNumber(data.invoice.po_number);
       setStatus(data.invoice.status || 'pending');
+      setPbInfo(pbInfoOf(data.invoice)); // 2026-12-14
       setAppliedAdjustment(data.invoice.adjustment_type ? { type: data.invoice.adjustment_type, value: data.invoice.adjustment_value } : null); // 2026-12-10
       if (!invoiceId) {
         setInvoiceId(data.invoice.id);
@@ -1467,50 +1525,123 @@ function BuyerPOImportInvoice() {
                 </BlockStack>
               </Card>
             ) : (
-              <InlineStack gap="600" blockAlign="end" wrap>
-                <BlockStack gap="050">
-                  <Text variant="bodySm" tone="subdued">Supplier</Text>
-                  <Text fontWeight="semibold">{supplier.name}</Text>
-                </BlockStack>
-                <Text tone="subdued">{supplier.currency}</Text>
-                {editingFxRate ? (
-                  <InlineStack gap="150" blockAlign="center">
-                    <div style={{ width: 100 }}>
-                      <TextField label="" labelHidden type="number" value={String(fxRateInput)} onChange={setFxRateInput} autoComplete="off" />
-                    </div>
-                    <Button size="slim" onClick={saveSupplierFxRate}>Save</Button>
-                  </InlineStack>
-                ) : (
-                  <Text tone="subdued">{supplier.currency === 'USD' ? supplier.fx_rate : '/'}</Text>
-                )}
-                <Button size="slim" onClick={() => setEditingFxRate(v => !v)} disabled={supplier.currency !== 'USD'}>
-                  {editingFxRate ? 'Cancel' : 'Edit'}
-                </Button>
-                <Text tone="subdued">Receiving Location: {location}</Text>
-                <div style={{ width: 180 }}>
-                  <TextField
-                    label="Invoice Number"
-                    placeholder="optional"
-                    value={invoiceNumber}
-                    onChange={handleReferenceChange}
-                    onBlur={saveReferenceOnBlur}
-                    autoComplete="off"
-                    disabled={disabled || !itemsEditable}
-                  />
-                </div>
-                {savingReference && <Text tone="subdued" variant="bodySm">Saving...</Text>}
-                <div style={{ width: 160 }}>
-                  <TextField
-                    label="Invoice Date"
-                    type="date"
-                    value={invoiceDate}
-                    onChange={handleDateChange}
-                    autoComplete="off"
-                    disabled={disabled || !itemsEditable}
-                  />
-                </div>
-                {savingDate && <Text tone="subdued" variant="bodySm">Saving...</Text>}
-              </InlineStack>
+              // Info strip after the PO exists — re-laid out 2026-12-14 (Hera,
+              // claude/PO_INFO_STRIP_PB_QTY.md): Supplier + currency pill · FX
+              // Rate (USD only, Edit as a text link) · Receiving · P/B qty (Add /
+              // Edit until WH received it) · Invoice Number · Invoice Date (plain
+              // text; still input boxes while the PO is Pending). Was one row
+              // of Supplier / currency / rate / Edit button / "Receiving
+              // Location: …" / two boxed fields.
+              (() => {
+                const pbBy = parsePbText(pbInfo.by);
+                const pbWh = parsePbText(pbInfo.wh);
+                const changedByWh = pbInfo.received && pbInfo.whSet && pbInfo.wh !== pbInfo.by;
+                const unitOf = (p) => (p ? (p.mode === 'B' ? 'Box qty' : 'Pallet qty') : 'P/B qty');
+                const pbLabel = pbEdit ? (pbEdit.mode === 'B' ? 'Box qty' : 'Pallet qty') : unitOf(changedByWh ? (pbWh || pbBy) : pbBy);
+                const pbEditable = !pbInfo.received;
+                const openPb = () => setPbEdit({ mode: pbBy ? pbBy.mode : 'P', qty: pbBy ? pbBy.qty : '' });
+                return (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', columnGap: 40, rowGap: 12 }}>
+                    <InfoField label="Supplier">
+                      <span style={{ fontWeight: 650, fontSize: 15 }}>{supplier.name}</span>
+                      <span style={{ background: '#e3e3e3', borderRadius: 999, padding: '0 10px', fontSize: 13, lineHeight: '22px' }}>{supplier.currency}</span>
+                    </InfoField>
+                    {supplier.currency === 'USD' && (
+                      <InfoField label="FX Rate">
+                        {editingFxRate ? (
+                          <>
+                            <div style={{ width: 90 }}>
+                              <TextField label="" labelHidden type="number" value={String(fxRateInput)} onChange={setFxRateInput} autoComplete="off" />
+                            </div>
+                            <LinkBtn onClick={saveSupplierFxRate}>Save</LinkBtn>
+                            <LinkBtn onClick={() => setEditingFxRate(false)}>Cancel</LinkBtn>
+                          </>
+                        ) : (
+                          <>
+                            <span>{supplier.fx_rate}</span>
+                            <LinkBtn onClick={() => setEditingFxRate(true)}>Edit</LinkBtn>
+                          </>
+                        )}
+                      </InfoField>
+                    )}
+                    <InfoField label="Receiving">{location}</InfoField>
+                    <InfoField label={pbLabel}>
+                      {pbEdit ? (
+                        <>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={pbEdit.mode === 'B'}
+                            aria-label="Switch between Pallet and Box"
+                            onClick={() => setPbEdit(p => ({ ...p, mode: p.mode === 'P' ? 'B' : 'P' }))}
+                            style={{
+                              width: 30, height: 16, borderRadius: 8, border: 'none', padding: 0, position: 'relative',
+                              background: pbEdit.mode === 'B' ? '#303030' : '#8a8a8a', cursor: 'pointer', flex: '0 0 auto',
+                            }}
+                          >
+                            <span style={{
+                              position: 'absolute', top: 2, left: pbEdit.mode === 'B' ? 16 : 2, width: 12, height: 12,
+                              borderRadius: '50%', background: 'white', transition: 'left 0.15s',
+                            }} />
+                          </button>
+                          <span style={{ fontSize: 13 }}>{pbEdit.mode === 'B' ? 'Box' : 'Pallet'}</span>
+                          <div style={{ width: 70 }}>
+                            <TextField label="" labelHidden value={pbEdit.qty} inputMode="numeric" autoComplete="off"
+                              onChange={(v) => setPbEdit(p => ({ ...p, qty: String(v).replace(/\D/g, '') }))} />
+                          </div>
+                          <LinkBtn onClick={savePb} disabled={savingPb}>{savingPb ? 'Saving...' : 'Save'}</LinkBtn>
+                          <LinkBtn onClick={() => setPbEdit(null)} disabled={savingPb}>Cancel</LinkBtn>
+                        </>
+                      ) : changedByWh ? (
+                        // WH received a different qty: Purchasing's struck through, then WH's
+                        <>
+                          {pbBy && <s style={{ color: '#8a8a8a' }}>{pbInfo.by}</s>}
+                          <span>{pbWh ? pbInfo.wh : '—'}</span>
+                          <span style={{ fontSize: 12, color: '#6d7175' }}>WH</span>
+                        </>
+                      ) : (
+                        <>
+                          {pbBy ? <span>{pbBy.qty}</span> : (!pbEditable && <span>—</span>)}
+                          {pbEditable && <LinkBtn onClick={openPb} disabled={disabled}>{pbBy ? 'Edit' : 'Add'}</LinkBtn>}
+                        </>
+                      )}
+                    </InfoField>
+                    <div style={{ flex: 1, minWidth: 0 }} />
+                    {itemsEditable ? (
+                      <>
+                        <div style={{ width: 160 }}>
+                          <TextField
+                            label="Invoice Number"
+                            placeholder="optional"
+                            value={invoiceNumber}
+                            onChange={handleReferenceChange}
+                            onBlur={saveReferenceOnBlur}
+                            autoComplete="off"
+                            disabled={disabled}
+                          />
+                          {savingReference && <Text tone="subdued" variant="bodySm">Saving...</Text>}
+                        </div>
+                        <div style={{ width: 150 }}>
+                          <TextField
+                            label="Invoice Date"
+                            type="date"
+                            value={invoiceDate}
+                            onChange={handleDateChange}
+                            autoComplete="off"
+                            disabled={disabled}
+                          />
+                          {savingDate && <Text tone="subdued" variant="bodySm">Saving...</Text>}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <InfoField label="Invoice Number">{invoiceNumber || '—'}</InfoField>
+                        <InfoField label="Invoice Date">{invoiceDate ? (() => { const [y, m, d] = invoiceDate.split('-'); return `${m}/${d}/${y}`; })() : '—'}</InfoField>
+                      </>
+                    )}
+                  </div>
+                );
+              })()
             )}
 
             {confirmed && itemsEditable && (

@@ -115,15 +115,22 @@ async function refreshItemStatus(db, ids) {
 // finished batch that has something to deliver (an all-zero request is just
 // done). Idempotent: called when shopping finishes and whenever the Schedule
 // / Store Dashboard loads, so batches finished before step 3 get theirs too.
+// Locations whose Store Supply never becomes a Schedule task (2026-12-14,
+// Hera): EDM01 and CAL01 — far stores, not on the truck route. Their
+// requests are still reviewed, approved and bought as usual.
+const NO_SUPPLY_TASK_LOCATIONS = ['EDM01', 'CAL01'];
+
 async function ensureSupplyTasks(db = pool) {
   const r = await db.query(
     `INSERT INTO wh_tasks (kind, supply_request_id, to_location, from_location)
      SELECT 'supply', r.id, r.location, 'HQ'
        FROM supply_requests r JOIN supply_deadlines d ON d.deadline = r.deadline
       WHERE d.finished_at IS NOT NULL AND r.status = 'approved'
+        AND NOT (r.location = ANY($1::text[]))
         AND EXISTS (SELECT 1 FROM supply_request_lines l WHERE l.request_id = r.id AND COALESCE(l.approved_qty, l.qty) > 0)
         AND NOT EXISTS (SELECT 1 FROM wh_tasks w WHERE w.kind = 'supply' AND w.supply_request_id = r.id)
-     ON CONFLICT DO NOTHING`
+     ON CONFLICT DO NOTHING`,
+    [NO_SUPPLY_TASK_LOCATIONS]
   );
   return r.rowCount;
 }

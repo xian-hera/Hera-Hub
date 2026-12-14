@@ -1201,6 +1201,35 @@ router.patch('/pending/:id/reference', async (req, res) => {
   }
 });
 
+// PATCH /api/po-invoices/pending/:id/pb — body: { mode: 'P' | 'B', qty }
+// (2026-12-14, Hera — claude/PO_INFO_STRIP_PB_QTY.md). Purchasing adds or
+// edits the PB qty after the PO was created, until Warehouse received it in
+// Receive Shipments (then it is WH's to confirm, and this is refused). Empty
+// qty clears it. A PO that never goes to Receive Shipments (Ship to HQ rule
+// "NOT shipping") is never received, so it stays editable.
+router.patch('/pending/:id/pb', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { mode, qty } = req.body || {};
+    const q = String(qty == null ? '' : qty).trim();
+    if (q !== '' && !/^\d+$/.test(q)) return res.status(400).json({ error: 'P / B qty must be a whole number.' });
+    const value = q === '' ? null : formatPbQty(mode, q);
+    const result = await pool.query(
+      `UPDATE po_invoices SET pb_qty = $1, updated_at = NOW() WHERE id = $2 AND wh_received_at IS NULL RETURNING *`,
+      [value, id]
+    );
+    if (result.rows.length === 0) {
+      const ex = await pool.query('SELECT wh_received_at FROM po_invoices WHERE id = $1', [id]);
+      if (ex.rows.length === 0) return res.status(404).json({ error: 'Invoice not found' });
+      return res.status(409).json({ error: 'Warehouse already received this PO — its P / B qty can no longer be changed here.' });
+    }
+    res.json(result.rows[0]);
+  } catch (e) {
+    console.error('PATCH /api/po-invoices/pending/:id/pb error:', e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ─── Notes (buyer + manager, one each, manager's is a "reply") ─────────────
 
 router.post('/pending/:id/notes/buyer', async (req, res) => {

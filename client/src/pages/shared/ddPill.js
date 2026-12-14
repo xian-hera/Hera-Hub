@@ -179,7 +179,8 @@ export function PBGreyPill({ pb }) {
 // of ids changes (pages that poll their own list don't re-fetch this).
 // → { pos: { [id]: { entries, pb } }, transfers: { [id]: { entries } } }
 const EMPTY = { pos: {}, transfers: {} };
-export function useDD({ poIds = [], transferIds = [] } = {}) {
+// refresh (2026-12-14): change it to fetch again (e.g. after the PB qty was edited).
+export function useDD({ poIds = [], transferIds = [], refresh = 0 } = {}) {
   const poKey = [...new Set(poIds.map(Number).filter(Boolean))].sort((a, b) => a - b).join(',');
   const trKey = [...new Set(transferIds.map(Number).filter(Boolean))].sort((a, b) => a - b).join(',');
   const [data, setData] = useState(EMPTY);
@@ -198,7 +199,7 @@ export function useDD({ poIds = [], transferIds = [] } = {}) {
       .then(d => { if (!cancelled) setData({ pos: d.pos || {}, transfers: d.transfers || {} }); })
       .catch(() => { if (!cancelled) setData(EMPTY); });
     return () => { cancelled = true; };
-  }, [poKey, trKey]);
+  }, [poKey, trKey, refresh]);
   return data;
 }
 

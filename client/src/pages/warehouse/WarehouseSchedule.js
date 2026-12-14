@@ -717,12 +717,19 @@ function WarehouseSchedule() {
   const single = selTasks.length === 1 ? selTasks[0] : null;
   const singleScheduled = single && where[single.id] ? where[single.id] : null;
   const canSplit = allUnscheduled && single && single.kind === 'po' && (single.pbCount || 0) > 1;
+  // Unsplit (2026-12-14, Hera): any card of a split PO (original or split,
+  // any level) that hasn't gone out / isn't on a locked day.
+  const canUnsplit = !!single && single.kind === 'po' && !!(single.parentId || single.hasChildren)
+    && !single.gone && !single.frozen && !lockedWhere[single.id];
   const slotLen = singleScheduled ? (slots[singleScheduled.key] || []).length : 0;
   // Store Supply tasks couldn't be deleted (2026-11-10); since 2026-11-26 (Hera)
   // they can, from Unscheduled only (not a tracked-back one).
   const canDelete = selTasks.length > 0 && selUn.length + selTracked.length === selTasks.length
     && !selTasks.some(t => t.kind === 'supply' && !selUn.includes(t))
-    && !selTasks.some(t => t.kind === 'online_boxes'); // Online Boxes / Online Supply: Fulfiller cancels them
+    && !selTasks.some(t => t.kind === 'online_boxes') // Online Boxes / Online Supply: Fulfiller cancels them
+    // 2026-12-14 (Hera): only Custom tasks can be deleted (a PO task was
+    // deleted by mistake). The rules above are kept for reference.
+    && selTasks.every(t => t.kind === 'custom');
   // Partner highlight: the other card of a split transfer that is hovered / selected.
   const litPairs = useMemo(() => {
     const s = new Set(selTasks.filter(t => t.kind === 'transfer' && t.leg).map(t => t.transferId));
@@ -1094,6 +1101,27 @@ function WarehouseSchedule() {
     }
   };
 
+  const unsplitSelected = async () => {
+    if (!single) return;
+    const base = single.poNumber || String(single.number || '').replace(/-\d+$/, '');
+    if (!window.confirm(`All splits based on ${base} will be cancelled.\n\n${base} goes back to one task with the whole P / B qty.`)) return;
+    setBusy(true);
+    setError('');
+    try {
+      const r = await fetch(`/api/warehouse/tasks/${single.id}/unsplit`, { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Failed to unsplit');
+      setSel([]);
+      await load({ keepDraft: true });
+      refreshWarehouseBadges();
+      showToast(`${base} unsplit`);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const openNumber = (t) => {
     if (t.kind === 'po') setPoPopup({ id: t.poInvoiceId, number: t.number });
     else if (t.kind === 'transfer') setTransferPopup(t.transferId);
@@ -1281,6 +1309,7 @@ function WarehouseSchedule() {
                 {selTracked.length === 0 && <span>Choose the day and morning or afternoon then click <b>{past ? 'Track back here' : 'Add Here'}</b></span>}
                 <span style={{ flex: 1 }} />
                 {canSplit && smallBtn('Split', () => setSplitTask(single))}
+                {canUnsplit && smallBtn(busy ? 'Working...' : 'Unsplit', unsplitSelected)}
                 {singleScheduled && singleScheduled.index > 0 && smallBtn('↑ Up', () => move(-1))}
                 {singleScheduled && singleScheduled.index < slotLen - 1 && smallBtn('↓ Down', () => move(1))}
                 {(selEdit.length > 0 || selTracked.length > 0) && smallBtn('Unschedule', unschedule, { color: '#c70a24' })}
