@@ -2567,6 +2567,101 @@ router.post('/pending/commit-many', async (req, res) => {
   }
 });
 
+// ─── Dry Commit (2026-12-15, Hera) ────────────────────────────────────────
+// POST /api/po-invoices/pending/dry-commit  { ids }
+// Read-only: nothing is written to Shopify or to the DB. Returns, per
+// (receiving location, SKU), the invoice quantity the selected POs would add
+// if committed — so the buyer can add it to an inventory CSV for the PO
+// Skill without a real commit (which would set off back-in-stock notices).
+// Uses the invoice quantity (not store_count), skips lines already committed
+// (partial commit) and committed / archived POs. Each barcode is looked up in
+// Shopify (same active-product filter as commit) to get the variant SKU the
+// inventory CSV uses.
+router.post('/pending/dry-commit', async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    if (ids.length === 0) return res.status(400).json({ error: 'No ids provided' });
+
+    const invRes = await pool.query(
+      `SELECT id, po_number, invoice_number, location, status FROM po_invoices WHERE id = ANY($1)`,
+      [ids]
+    );
+    const used = [];
+    const skipped = [];
+    invRes.rows.forEach(inv => {
+      if (inv.status === 'committed' || inv.status === 'archived') {
+        skipped.push({ id: inv.id, po_number: inv.po_number || inv.invoice_number, reason: 'already committed' });
+      } else {
+        used.push(inv);
+      }
+    });
+    const invById = new Map(used.map(inv => [inv.id, inv]));
+
+    const itemsRes = used.length === 0 ? { rows: [] } : await pool.query(
+      `SELECT invoice_id, sku, quantity FROM po_invoice_items
+        WHERE invoice_id = ANY($1) AND committed IS NOT TRUE`,
+      [used.map(inv => inv.id)]
+    );
+
+    const lineMap = new Map(); // `${location}\u0000${sku}` → line
+    const noSku = [];
+    itemsRes.rows.forEach(item => {
+      const inv = invById.get(item.invoice_id);
+      const qty = Number(item.quantity) || 0;
+      if (!inv || qty === 0) return;
+      const sku = String(item.sku || '').trim();
+      const poNumber = inv.po_number || inv.invoice_number;
+      if (!sku) { noSku.push({ po_number: poNumber, location: inv.location, qty }); return; }
+      const key = `${inv.location}\u0000${sku}`;
+      if (!lineMap.has(key)) lineMap.set(key, { location: inv.location, barcode: sku, qty: 0, poNumbers: [] });
+      const line = lineMap.get(key);
+      line.qty += qty;
+      if (!line.poNumbers.includes(poNumber)) line.poNumbers.push(poNumber);
+    });
+    const lines = [...lineMap.values()];
+
+    // Barcode → Shopify variant SKU (the inventory CSV's "Product variant SKU").
+    const barcodes = [...new Set(lines.map(l => l.barcode))];
+    const variantSkuByBarcode = new Map();
+    if (barcodes.length > 0) {
+      const { getShopify, getSession } = require('../shopify');
+      const session = await getSession();
+      const shopify = getShopify();
+      const client = new shopify.clients.Graphql({ session });
+      const CHUNK_SIZE = 50;
+      for (let i = 0; i < barcodes.length; i += CHUNK_SIZE) {
+        const chunk = barcodes.slice(i, i + CHUNK_SIZE);
+        const filter = activeFilter(chunk.map(b => `barcode:${searchQuote(b)}`).join(' OR '));
+        const response = await shopifyRequest(client, `
+          query dryCommitSkus($filter: String!) {
+            productVariants(first: 250, query: $filter) {
+              edges { node { barcode sku } }
+            }
+          }
+        `, { filter });
+        (response?.data?.productVariants?.edges || []).forEach(({ node }) => {
+          const b = String(node?.barcode || '').trim();
+          if (b && !variantSkuByBarcode.has(b)) variantSkuByBarcode.set(b, String(node.sku || '').trim());
+        });
+      }
+    }
+    lines.forEach(l => {
+      l.found = variantSkuByBarcode.has(l.barcode);
+      l.variantSku = l.found ? variantSkuByBarcode.get(l.barcode) : '';
+    });
+
+    res.json({
+      invoices: used.map(inv => ({ id: inv.id, po_number: inv.po_number || inv.invoice_number, location: inv.location })),
+      skipped,
+      lines,
+      noSku,
+    });
+  } catch (e) {
+    console.error('POST /api/po-invoices/pending/dry-commit error:', e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ─── Undo commit ──────────────────────────────────────────────────────────
 // (2026-10-09, Hera) Reverses a committed invoice as if it never happened:
 //   - inventory: subtracts item.committed_qty at the invoice's location (a

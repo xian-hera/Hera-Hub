@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import Papa from 'papaparse';
 import {
-  Page, Layout, Card, Button, BlockStack, InlineStack, Text, TextField, Checkbox, Banner, Spinner, Badge
+  Page, Layout, Card, Button, BlockStack, InlineStack, Text, TextField, Checkbox, Banner, Spinner, Badge, Modal
 } from '@shopify/polaris';
 import { useNavigate } from 'react-router-dom';
 import MultiSelectDropdown from '../../components/MultiSelectDropdown';
@@ -58,6 +59,109 @@ const LIST_COLUMNS = ['PO Number', 'Supplier', 'Location', 'Schedule', 'Quantity
 const HIDDEN_COLUMNS = ['Quantity', 'Subtotal'];
 const HIDDEN_COLUMNS_PHONE = [...HIDDEN_COLUMNS, 'Schedule'];
 
+// ─── Dry Commit (2026-12-15, Hera) ──────────────────────────────────────────
+// The buyer's PO Skill reads an inventory CSV (Inventory location / Product
+// variant SKU / Ending inventory units). Dry Commit adds the selected POs'
+// invoice quantities to that CSV as if they were committed — nothing is
+// written to Shopify or the Hub, so no back-in-stock notice goes out.
+// Rows: same columns and order as the uploaded file; a (location, SKU) pair
+// the file doesn't have is added at the end. Lines whose SKU can't be found
+// are left out and listed in the summary.
+const normText = (v) => String(v == null ? '' : v).trim().toLowerCase();
+// Spreadsheet apps drop leading zeros from number-looking SKUs — compare without them as a fallback.
+const noLeadingZeros = (v) => normText(v).replace(/^0+(?=.)/, '');
+const parseUnits = (v) => {
+  const n = Number(String(v == null ? '' : v).replace(/,/g, '').trim());
+  return Number.isFinite(n) ? n : 0;
+};
+function findCsvColumns(header) {
+  const h = header.map(normText);
+  const sku = h.findIndex(x => x.includes('sku'));
+  const qty = h.findIndex((x, i) => i !== sku && (x.includes('units') || x.includes('quantity') || x.includes('on hand') || x.includes('available')));
+  const loc = h.findIndex((x, i) => i !== sku && i !== qty && x.includes('location'));
+  return { loc, sku, qty };
+}
+function applyDryCommit(text, data) {
+  const hadBom = text.charCodeAt(0) === 0xFEFF;
+  const body = hadBom ? text.slice(1) : text;
+  const newline = body.includes('\r\n') ? '\r\n' : '\n';
+  const parsed = Papa.parse(body, { skipEmptyLines: true });
+  const rows = parsed.data;
+  if (!rows.length) throw new Error('The CSV file is empty.');
+  const header = rows[0];
+  const col = findCsvColumns(header);
+  if (col.loc < 0 || col.sku < 0 || col.qty < 0) {
+    throw new Error('Could not find the location, SKU and quantity columns in this CSV (expected e.g. "Inventory location", "Product variant SKU", "Ending inventory units (at location)").');
+  }
+
+  const exact = new Map();   // loc|sku → row index (first one)
+  const loose = new Map();   // loc|sku without leading zeros → row index
+  const locSpelling = new Map(); // normalized location → as written in the file
+  for (let r = 1; r < rows.length; r++) {
+    const row = rows[r];
+    const loc = normText(row[col.loc]);
+    if (!loc) continue;
+    if (!locSpelling.has(loc)) locSpelling.set(loc, String(row[col.loc]).trim());
+    const k1 = `${loc}|${normText(row[col.sku])}`;
+    const k2 = `${loc}|${noLeadingZeros(row[col.sku])}`;
+    if (!exact.has(k1)) exact.set(k1, r);
+    if (!loose.has(k2)) loose.set(k2, r);
+  }
+
+  let updated = 0;
+  let added = 0;
+  const unmatched = [];
+  const missingLocations = new Set();
+  (data.lines || []).forEach(line => {
+    const loc = normText(line.location);
+    if (!locSpelling.has(loc)) missingLocations.add(line.location);
+    const keys = [line.barcode, line.variantSku].filter(Boolean);
+    let idx;
+    for (const k of keys) { idx = exact.get(`${loc}|${normText(k)}`); if (idx !== undefined) break; }
+    if (idx === undefined) {
+      for (const k of keys) { idx = loose.get(`${loc}|${noLeadingZeros(k)}`); if (idx !== undefined) break; }
+    }
+    if (idx !== undefined) {
+      const total = parseUnits(rows[idx][col.qty]) + Number(line.qty || 0);
+      rows[idx][col.qty] = String(total);
+      updated += 1;
+      return;
+    }
+    if (!line.found) {
+      unmatched.push({ ...line, reason: 'Not found in Shopify (by barcode)' });
+      return;
+    }
+    if (!line.variantSku) {
+      unmatched.push({ ...line, reason: 'The Shopify variant has no SKU' });
+      return;
+    }
+    const row = header.map(() => '');
+    row[col.loc] = locSpelling.get(loc) || line.location;
+    row[col.sku] = line.variantSku;
+    row[col.qty] = String(Number(line.qty || 0));
+    const newIdx = rows.length;
+    rows.push(row);
+    // A later line for the same location + SKU adds to this new row.
+    exact.set(`${loc}|${normText(line.variantSku)}`, newIdx);
+    loose.set(`${loc}|${noLeadingZeros(line.variantSku)}`, newIdx);
+    added += 1;
+  });
+
+  const csv = (hadBom ? '﻿' : '') + Papa.unparse(rows, { newline }) + newline;
+  return { csv, updated, added, unmatched, missingLocations: [...missingLocations] };
+}
+function downloadCsv(csv, fileName) {
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 // Archived PO hint pills (2026-11-30, Hera), in the free space of the
 // Schedule column (Quantity / Subtotal are hidden), right of the DD / PB pills:
 // "Store Note" (orange) — the store left a PO note or any line note;
@@ -110,6 +214,10 @@ function BuyerPOCommitLater() {
   const [committing, setCommitting] = useState(false);
   const [sendingToStore, setSendingToStore] = useState(false);
   const [selectedIds, setSelectedIds] = useState([]);
+  // Dry Commit (2026-12-15): hidden file picker + the summary shown after the download.
+  const dryFileRef = useRef(null);
+  const [dryRunning, setDryRunning] = useState(false);
+  const [drySummary, setDrySummary] = useState(null);
   const [search, setSearch] = useState('');
 
   // Filter card — Status / Location / Supplier, each a multi-select whose
@@ -283,6 +391,35 @@ function BuyerPOCommitLater() {
       setError(e.message);
     } finally {
       setSendingToStore(false);
+    }
+  };
+
+  // Dry Commit: pick the inventory CSV, ask the server what the selected POs
+  // would add, write it into the CSV and download it. Changes nothing.
+  const handleDryCommitFile = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file || selectedIds.length === 0) return;
+    setDryRunning(true);
+    setError('');
+    try {
+      const text = await file.text();
+      const res = await fetch('/api/po-invoices/pending/dry-commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: selectedIds }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Dry Commit failed');
+      const result = applyDryCommit(text, data);
+      const base = file.name.replace(/\.csv$/i, '');
+      const outName = `${base}_dry_commit.csv`;
+      downloadCsv(result.csv, outName);
+      setDrySummary({ ...result, fileName: outName, invoices: data.invoices || [], skipped: data.skipped || [], noSku: data.noSku || [] });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setDryRunning(false);
     }
   };
 
@@ -541,6 +678,10 @@ function BuyerPOCommitLater() {
             </Card>
 
             <InlineStack gap="200" align="end">
+              {selectedIds.length > 0 && (
+                <Button loading={dryRunning} disabled={dryRunning} onClick={() => dryFileRef.current && dryFileRef.current.click()}>Dry Commit</Button>
+              )}
+              <input ref={dryFileRef} type="file" accept=".csv,text/csv" style={{ display: 'none' }} onChange={handleDryCommitFile} />
               <Button tone="critical" disabled={selectedIds.length === 0} onClick={handleDelete}>Delete Selected</Button>
               <Button disabled={selectedIds.length === 0 || sendingToStore} onClick={() => handleSendToStore(selectedIds)}>Send Selected to Store</Button>
               <Button disabled={selectedIds.length === 0 || committing} onClick={() => handleCommit(selectedIds)}>Commit Selected</Button>
@@ -595,6 +736,74 @@ function BuyerPOCommitLater() {
           </BlockStack>
         </Layout.Section>
       </Layout>
+      {drySummary && (
+        <Modal
+          open
+          onClose={() => setDrySummary(null)}
+          title="Dry Commit — CSV downloaded"
+          secondaryActions={[{ content: 'Close', onAction: () => setDrySummary(null) }]}
+        >
+          <Modal.Section>
+            <BlockStack gap="300">
+              <Text>
+                <b>{drySummary.fileName}</b> was downloaded. Nothing was changed in Shopify or in the Hub.
+              </Text>
+              <Text>
+                POs added ({drySummary.invoices.length}): {drySummary.invoices.map(i => i.po_number).join(', ') || '—'}
+              </Text>
+              <Text>
+                Rows updated: <b>{drySummary.updated}</b> · Rows added at the end: <b>{drySummary.added}</b> · Not matched: <b>{drySummary.unmatched.length + drySummary.noSku.length}</b>
+              </Text>
+              {drySummary.skipped.length > 0 && (
+                <Text tone="subdued">
+                  Skipped (already committed): {drySummary.skipped.map(x => x.po_number).join(', ')}
+                </Text>
+              )}
+              {drySummary.missingLocations.length > 0 && (
+                <Banner tone="warning">
+                  {drySummary.missingLocations.join(', ')} {drySummary.missingLocations.length === 1 ? 'is' : 'are'} not in the uploaded CSV — {drySummary.missingLocations.length === 1 ? 'its' : 'their'} rows were added at the end. Please check the location names match.
+                </Banner>
+              )}
+              {(drySummary.unmatched.length > 0 || drySummary.noSku.length > 0) && (
+                <BlockStack gap="100">
+                  <Text fontWeight="semibold">Not added to the CSV</Text>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                    <thead>
+                      <tr style={{ borderBottom: '1px solid #e1e3e5', textAlign: 'left' }}>
+                        <th style={{ padding: '4px 6px' }}>PO</th>
+                        <th style={{ padding: '4px 6px' }}>Location</th>
+                        <th style={{ padding: '4px 6px' }}>SKU</th>
+                        <th style={{ padding: '4px 6px', textAlign: 'right' }}>Qty</th>
+                        <th style={{ padding: '4px 6px' }}>Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {drySummary.unmatched.map((u, i) => (
+                        <tr key={`u${i}`} style={{ borderBottom: '1px solid #f1f1f1' }}>
+                          <td style={{ padding: '4px 6px' }}>{(u.poNumbers || []).join(', ')}</td>
+                          <td style={{ padding: '4px 6px' }}>{u.location}</td>
+                          <td style={{ padding: '4px 6px' }}>{u.barcode}</td>
+                          <td style={{ padding: '4px 6px', textAlign: 'right' }}>{u.qty}</td>
+                          <td style={{ padding: '4px 6px' }}>{u.reason}</td>
+                        </tr>
+                      ))}
+                      {drySummary.noSku.map((u, i) => (
+                        <tr key={`n${i}`} style={{ borderBottom: '1px solid #f1f1f1' }}>
+                          <td style={{ padding: '4px 6px' }}>{u.po_number}</td>
+                          <td style={{ padding: '4px 6px' }}>{u.location}</td>
+                          <td style={{ padding: '4px 6px' }}>—</td>
+                          <td style={{ padding: '4px 6px', textAlign: 'right' }}>{u.qty}</td>
+                          <td style={{ padding: '4px 6px' }}>Line has no SKU on the PO</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </BlockStack>
+              )}
+            </BlockStack>
+          </Modal.Section>
+        </Modal>
+      )}
     </Page>
   );
 }
