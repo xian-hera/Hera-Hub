@@ -366,11 +366,26 @@ router.get('/scheduled', async (req, res) => {
 router.post('/scheduled/delete', async (req, res) => {
   try {
     const ids = Array.isArray(req.body.ids) ? req.body.ids.map(Number).filter(Boolean) : [];
+    // Sale end date (2026-12-17): a deleted Reverse of a Promotion empties
+    // custom.price_until on its SKUs — the sale no longer has an end date.
+    const untilClears = (await pool.query(
+      `SELECT r.id, i.id AS item_id, i.variant_id FROM price_change_tasks r
+       JOIN price_change_tasks o ON o.id = r.reverse_of AND o.task_type = 'promotion'
+       JOIN price_change_items i ON i.task_id = r.id AND i.variant_id IS NOT NULL
+       WHERE r.id = ANY($1) AND r.status = 'scheduled'`, [ids]
+    )).rows;
     const r = await pool.query(
       `DELETE FROM price_change_tasks WHERE id = ANY($1) AND status IN ('scheduled', 'failed') RETURNING id`, [ids]
     );
     await pool.query('DELETE FROM price_change_items WHERE task_id = ANY($1)', [r.rows.map(x => x.id)]);
     res.json({ deleted: r.rowCount });
+    const deleted = new Set(r.rows.map(x => x.id));
+    const byTask = new Map();
+    untilClears.filter(x => deleted.has(x.id)).forEach(x => {
+      if (!byTask.has(x.id)) byTask.set(x.id, []);
+      byTask.get(x.id).push({ id: x.item_id, variant_id: x.variant_id });
+    });
+    for (const [taskId, items] of byTask) await PC.syncPriceUntilForReverse(taskId, { clear: true, items });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -423,6 +438,10 @@ router.patch('/:id/schedule', async (req, res) => {
       [t.id, applyAt, reverseAt, reverseAt ? reverseType : null]
     );
     res.json(r.rows[0]);
+    // Sale end date (2026-12-17): a moved Reverse rewrites custom.price_until.
+    if (r.rows[0] && t.reverse_of && b.when && new Date(applyAt).getTime() !== new Date(t.scheduled_at).getTime()) {
+      await PC.syncPriceUntilForReverse(t.id, { at: applyAt });
+    }
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

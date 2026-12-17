@@ -107,6 +107,29 @@ function torontoToDate(ymd, hm) {
   return new Date(guess);
 }
 
+// ─── Sale dates: variant custom.price_until (2026-12-17, Hera) ────────────────
+// A Promotion (Sale) task with a Reverse writes "23 DEC - 03 JAN" — the day
+// the new price takes effect (when the task runs: its scheduled day, or
+// today for Publish now) to the reverse day, both in Toronto — on every SKU
+// whose price change worked, always overwriting. The Reverse empties it on
+// every SKU (also the ones it skips). Moving the reverse time rewrites it;
+// deleting the reverse empties it.
+// (First version wrote "ENDS / FIN : 03 JAN"; changed the same day, Hera.)
+const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+function dayMonth(at) {
+  const d = at instanceof Date ? at : new Date(at);
+  if (Number.isNaN(d.getTime())) return null;
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: TIMEZONE, month: 'numeric', day: '2-digit',
+  }).formatToParts(d).map(x => [x.type, x.value]));
+  return `${p.day} ${MONTHS[Number(p.month) - 1]}`;
+}
+function priceUntilText(from, to) {
+  const a = dayMonth(from);
+  const b = dayMonth(to);
+  return a && b ? `${a} - ${b}` : null;
+}
+
 // ─── Shopify lookups ─────────────────────────────────────────────────────────
 // Exact SKU → variants (Active + Draft). Map sku → [variant].
 async function findBySku(skus) {
@@ -388,6 +411,55 @@ async function writeNames(sets) {
   return errors;
 }
 
+async function writePriceUntil(sets) {
+  // sets: [{ itemId, variantId, value }] — variant custom.price_until (single line text)
+  const errors = new Map();
+  for (let i = 0; i < sets.length; i += 25) {
+    const batch = sets.slice(i, i + 25);
+    try {
+      const data = await gql(
+        `mutation($m: [MetafieldsSetInput!]!) { metafieldsSet(metafields: $m) { metafields { id } userErrors { field message } } }`,
+        { m: batch.map(b => ({ ownerId: b.variantId, namespace: 'custom', key: 'price_until', type: 'single_line_text_field', value: b.value })) }
+      );
+      const msg = userErrorText(data.metafieldsSet);
+      if (msg) batch.forEach(b => errors.set(b.itemId, `End date not set — ${msg}`));
+    } catch (e) {
+      batch.forEach(b => errors.set(b.itemId, `End date not set — ${e.message}`));
+    }
+  }
+  return errors;
+}
+
+// Reverse task moved / deleted (routes/priceChangeTasks.js): rewrite or
+// empty custom.price_until on the SKUs of the reverse task. Only when the
+// original is a Promotion. Errors are logged, never thrown.
+async function syncPriceUntilForReverse(reverseTaskId, { at = null, clear = false, items = null } = {}) {
+  try {
+    const t = (await pool.query(
+      `SELECT r.id, o.task_type AS original_type, o.applied_at AS original_applied_at FROM price_change_tasks r
+       JOIN price_change_tasks o ON o.id = r.reverse_of WHERE r.id = $1`, [reverseTaskId]
+    )).rows[0];
+    if (!t && !items) return;
+    if (t && t.original_type !== 'promotion') return;
+    const list = items || (await pool.query(
+      'SELECT id, variant_id FROM price_change_items WHERE task_id = $1 AND variant_id IS NOT NULL', [reverseTaskId]
+    )).rows;
+    if (!list.length) return;
+    let errors;
+    if (clear) {
+      errors = await clearMetafields(list.map(x => ({ itemId: x.id, variantId: x.variant_id, namespace: 'custom', key: 'price_until' })));
+    } else {
+      // from = the day the sale price took effect (the original's run)
+      const value = priceUntilText((t && t.original_applied_at) || new Date(), at);
+      if (!value) return;
+      errors = await writePriceUntil(list.map(x => ({ itemId: x.id, variantId: x.variant_id, value })));
+    }
+    if (errors.size) console.error(`[price-change] price_until ${clear ? 'clear' : 'update'} for reverse ${reverseTaskId}: ${errors.size} failed — ${[...errors.values()][0]}`);
+  } catch (e) {
+    console.error(`[price-change] price_until sync for reverse ${reverseTaskId} failed:`, e.message);
+  }
+}
+
 async function writeWigNumbers(sets) {
   // sets: [{ productId, value, type, itemIds }] — product metafield
   // custom.wig_number (WIG + Discontinued). Returns Map itemId → error.
@@ -487,6 +559,14 @@ async function applyTask(taskId) {
     }
   };
   const planned = new Map(); // itemId → fields
+  // Sale end date (2026-12-17): Promotion + Reverse → write; Reverse → empty.
+  const untilText = (!task.reverse_of && task.task_type === 'promotion' && task.reverse_at) ? priceUntilText(new Date(), task.reverse_at) : null;
+  const untilSets = [];
+  const untilClears = [];
+  const queueUntil = (it) => {
+    if (untilText) untilSets.push({ itemId: it.id, variantId: it.variant_id, value: untilText });
+    else if (task.reverse_of) untilClears.push({ itemId: it.id, variantId: it.variant_id, namespace: 'custom', key: 'price_until' });
+  };
   // Regular: supplier costs from the CSV (2026-11-09) — safe to repeat.
   const costSets = [];
   const queueCosts = (it) => {
@@ -517,9 +597,14 @@ async function applyTask(taskId) {
         if (task.task_type === 'discontinued' && !task.reverse_of) queueClears(it, cur);
         queueWig(it, cur); // safe to repeat
         queueCosts(it); // safe to repeat
+        queueUntil(it); // safe to repeat
         continue;
       }
-      if (!isNew && !isOld) { await skipItem(it.id, 'Changed in Shopify while the price change was running — not changed'); continue; }
+      if (!isNew && !isOld) {
+        await skipItem(it.id, 'Changed in Shopify while the price change was running — not changed');
+        if (task.reverse_of) queueUntil(it); // the sale is over: end date emptied anyway (2026-12-17, Hera)
+        continue;
+      }
       // write again with the values recorded the first time (price already
       // done → only the name is left)
       f = isNew ? { ...recorded, priceDone: true } : recorded;
@@ -558,7 +643,13 @@ async function applyTask(taskId) {
       const untouched = sameMoney(cur.price, o.new_price)
         && (toCents(cur.compareAt) || null) === (toCents(o.new_compare_at) || null)
         && (!o.set_discontinued || String(cur.discontinued) === 'true');
-      if (!untouched) { await skipItem(it.id, 'Changed in Shopify since the price change — not reversed'); continue; }
+      if (!untouched) {
+        await skipItem(it.id, 'Changed in Shopify since the price change — not reversed');
+        // The sale is over: its end date is emptied even though the price
+        // is left as it is (2026-12-17, Hera).
+        queueUntil(it);
+        continue;
+      }
       f = {
         oldPrice: cur.price, oldCompareAt: cur.compareAt, oldDiscontinued: cur.discontinued,
         newPrice: o.old_price, newCompareAt: o.old_compare_at, setDiscontinued: false,
@@ -580,6 +671,7 @@ async function applyTask(taskId) {
     if (f.setDiscontinued && task.task_type === 'discontinued' && !task.reverse_of) queueClears(it, cur);
     queueWig(it, cur);
     queueCosts(it);
+    if (!f.labelOnly) queueUntil(it);
     if (f.restoreDiscontinued) {
       if (f.restoreValue == null) metaDel.push({ itemId: it.id, variantId: it.variant_id });
       else metaSet.push({ itemId: it.id, variantId: it.variant_id, value: String(f.restoreValue) });
@@ -612,10 +704,17 @@ async function applyTask(taskId) {
   for (const [id, msg] of costErrors) {
     if (!planned.has(id)) await pool.query(`UPDATE price_change_items SET apply_note = $2 WHERE id = $1`, [id, msg]);
   }
+  // Sale end date — only for SKUs whose price write worked.
+  const untilErrors = await writePriceUntil(untilSets.filter(m => !priceErrors.has(m.itemId)));
+  const untilClearErrors = await clearMetafields(untilClears.filter(m => !priceErrors.has(m.itemId)));
+  for (const [id, msg] of [...untilErrors, ...untilClearErrors]) {
+    // added to the note (a skipped item keeps its reason)
+    if (!planned.has(id)) await pool.query(`UPDATE price_change_items SET apply_note = CONCAT_WS(' · ', apply_note, $2::text) WHERE id = $1`, [id, msg]);
+  }
   for (const [id, f] of planned) {
     if (priceErrors.has(id)) await setItem(id, { ...f, status: 'failed', note: `Not changed — ${priceErrors.get(id)}` });
     else {
-      const note = [f.labelOnly ? 'Label only' : null, metaErrors.get(id), nameErrors.get(id), clearErrors.get(id), wigErrors.get(id), costErrors.get(id)].filter(Boolean).join(' · ') || null;
+      const note = [f.labelOnly ? 'Label only' : null, metaErrors.get(id), nameErrors.get(id), clearErrors.get(id), wigErrors.get(id), costErrors.get(id), untilErrors.get(id), untilClearErrors.get(id)].filter(Boolean).join(' · ') || null;
       // A name that could not be written is not recorded as the new name.
       const nameFailed = nameErrors.has(id);
       await setItem(id, { ...f, newName: nameFailed ? null : f.newName, status: 'done', note, nameWritten: !!f.newName && !nameFailed });
@@ -747,4 +846,5 @@ module.exports = {
   TIMEZONE, PUBLISH_DELAY_MIN, MIN_LEAD_MIN, MIN_REVERSE_GAP_MIN, TASK_TYPES,
   getSettings, saveSettings, ruleForType, applyRule, toCents, fromCents, torontoToDate,
   findBySku, variantState, processRows, discontinuedName, emptyMetafieldsForType, RESERVED_METAFIELDS, nextTaskNo, applyTask, publishTask, runDue,
+  priceUntilText, syncPriceUntilForReverse,
 };
