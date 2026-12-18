@@ -68,6 +68,8 @@ const CashSettings = lazyWithReload(() => import(/* webpackChunkName: "crm" */ '
 // Operation › Labor Efficiency + Store › Labor Efficiency (2026-12-18, Hera — claude/LABOR_EFFICIENCY_SPEC.md)
 const LaborEfficiency = lazyWithReload(() => import(/* webpackChunkName: "crm" */ './pages/crm/LaborEfficiency'));
 const ManagerLaborEfficiency = lazyWithReload(() => import(/* webpackChunkName: "manager" */ './pages/manager/ManagerLaborEfficiency'));
+// Operation › Settings › Store Accounts (2026-12-18, Hera — claude/STORE_ACCESS_BY_ACCOUNT.md)
+const StoreAccounts = lazyWithReload(() => import(/* webpackChunkName: "crm" */ './pages/crm/StoreAccounts'));
 // Online — new section split out of CRM/Growth (2026-09-21, Hera): Birthday
 // Reward + Influencer Management, moved here from ./pages/crm, gated by
 // their own online_pin instead of crm_pin. See pages/online/OnlineHome.js.
@@ -254,6 +256,7 @@ function App() {
           {/* CRM */}
           <Route path="/crm" element={<CRMHome />} />
           <Route path="/crm/settings" element={<CRMSettings />} />
+          <Route path="/crm/settings/store-accounts" element={<StoreAccounts />} />
           <Route path="/crm/hairdressers" element={<HairdresserList />} />
           <Route path="/crm/hairdressers/settle-commissions" element={<SettleCommissions />} />
           <Route path="/crm/hairdressers/:id" element={<HairdresserDetail />} />

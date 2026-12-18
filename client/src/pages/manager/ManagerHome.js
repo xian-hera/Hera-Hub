@@ -10,7 +10,7 @@ import ManagerDashboard, { useStoreDashboard } from './ManagerDashboard';
 // by ManagerLocationGate before this page renders; see
 // client/src/accountMemory.js. localStorage 'managerLocation' is still
 // written as the fallback.
-import { getManagerLocation, saveManagerLocation } from '../../accountMemory';
+import { getManagerLocation, saveManagerLocation, getLocationAccess } from '../../accountMemory';
 import { getDeviceKeypad, setDeviceKeypad } from '../../components/NumberKeypad';
 
 // Store home (2026-10-22, Hera — claude/STORE_DASHBOARD_AND_LINE_NOTES.md):
@@ -93,6 +93,11 @@ function ManagerHome() {
   const [showWarning, setShowWarning] = useState(false);
   const [badges, setBadges]           = useState({ inventoryCount: 0, labelPrint: 0, poReceiving: 0, transfer: 0 });
   const [pickerOpen, setPickerOpen]   = useState(false);
+  // Store access (2026-12-18, Hera — claude/STORE_ACCESS_BY_ACCOUNT.md):
+  // a normal account is fixed to its store (+ extra stores from Operation);
+  // a super user / not-yet-fixed / unidentified account may pick any store.
+  const [access, setAccess]           = useState(getLocationAccess);
+  const [pickError, setPickError]     = useState('');
   // Number input on this device (2026-11-12, Hera) — remembered on the device.
   const [useKeypad, setUseKeypad]     = useState(getDeviceKeypad);
   const chooseKeypad = (on) => { setUseKeypad(on); setDeviceKeypad(on); };
@@ -156,14 +161,34 @@ function ManagerHome() {
   // Location pill → pick a location: saved at once for the Shopify account
   // (server, overwrite) + this device, like the old Confirm. Not awaited:
   // the UI moves on immediately, like before.
+  // Store access (2026-12-18): the server may refuse a store this account
+  // may not use → back to the previous one, with the message.
   const handlePickLocation = (name) => {
     setPickerOpen(false);
     if (!name) return;
-    saveManagerLocation(name);
+    const prev = { location, confirmed };
     setLocation(name);
     setConfirmed(true);
     setShowWarning(false);
+    setPickError('');
+    saveManagerLocation(name).then((ok) => {
+      const a = getLocationAccess();
+      setAccess(a);
+      if (!ok && a.identified && !a.isSuper && a.allowed && !a.allowed.includes(name)) {
+        setLocation(prev.location);
+        setConfirmed(prev.confirmed);
+        setPickError('To switch stores, please contact Operation.');
+      }
+    });
   };
+
+  // Which stores the pill offers. restricted = fixed account (allowed list).
+  const restricted = access.identified && !access.isSuper && Array.isArray(access.allowed);
+  const pickable = restricted
+    ? (locationNames.filter(l => access.allowed.includes(l)).length
+      ? locationNames.filter(l => access.allowed.includes(l)) : access.allowed)
+    : locationNames;
+  const canSwitch = !restricted || pickable.length > 1;
 
   const handleNavigate = (path) => {
     if (!confirmed) { setShowWarning(true); return; }
@@ -176,22 +201,30 @@ function ManagerHome() {
       onClose={() => setPickerOpen(false)}
       preferredAlignment="left"
       activator={(
-        <button type="button" style={PILL_STYLE} onClick={() => setPickerOpen(v => !v)}>
+        <button type="button" style={canSwitch ? PILL_STYLE : { ...PILL_STYLE, cursor: 'default' }} onClick={() => setPickerOpen(v => !v)}>
           {confirmed && location ? location : 'Choose Location'}
-          <span aria-hidden="true" style={{ fontSize: 10, opacity: 0.85 }}>▼</span>
+          {canSwitch && <span aria-hidden="true" style={{ fontSize: 10, opacity: 0.85 }}>▼</span>}
         </button>
       )}
     >
-      <div style={{ maxHeight: 360, overflowY: 'auto' }}>
-        <ActionList
-          actionRole="menuitem"
-          items={locationNames.map(l => ({
-            content: l,
-            active: confirmed && l === location,
-            onAction: () => handlePickLocation(l),
-          }))}
-        />
-      </div>
+      {canSwitch ? (
+        <div style={{ maxHeight: 360, overflowY: 'auto' }}>
+          <ActionList
+            actionRole="menuitem"
+            items={pickable.map(l => ({
+              content: l,
+              active: confirmed && l === location,
+              onAction: () => handlePickLocation(l),
+            }))}
+          />
+        </div>
+      ) : (
+        // Fixed to one store (2026-12-18): no list, just the message.
+        <div style={{ padding: '12px 16px', maxWidth: 260 }}>
+          <Text>To switch stores, please contact Operation.</Text>
+          {access.accountId && <Text tone="subdued" variant="bodySm">Account ID: {access.accountId}</Text>}
+        </div>
+      )}
     </Popover>
   );
 
@@ -208,6 +241,9 @@ function ManagerHome() {
           <BlockStack gap="400">
             {locationsError && !confirmed && (
               <Banner tone="critical">Could not load the location list: {locationsError}</Banner>
+            )}
+            {pickError && (
+              <Banner tone="critical" onDismiss={() => setPickError('')}>{pickError}</Banner>
             )}
             {showWarning && (
               <Banner tone="critical" onDismiss={() => setShowWarning(false)}>

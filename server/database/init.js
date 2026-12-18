@@ -317,6 +317,29 @@ const initDatabase = async () => {
         updated_at TIMESTAMPTZ DEFAULT NOW()
       )
     `);
+    // store_access (2026-12-18, Hera): which Store location(s) an account may
+    // use. home_location = its fixed store (set by its first choice, or by
+    // Operation); extra_locations = stores Operation added for it; is_super =
+    // may switch to any store (the old behaviour). See routes/accountMemory.js.
+    // manager_locations above stays "the store it is looking at now".
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS store_access (
+        account_id      TEXT PRIMARY KEY,
+        home_location   TEXT,
+        extra_locations TEXT[] NOT NULL DEFAULT '{}',
+        is_super        BOOLEAN NOT NULL DEFAULT FALSE,
+        note            TEXT,
+        last_seen_at    TIMESTAMPTZ,
+        updated_at      TIMESTAMPTZ DEFAULT NOW()
+      )
+    `);
+    // Every account's current store becomes its fixed store (once; an account
+    // that already has a store_access row is left alone).
+    await client.query(`
+      INSERT INTO store_access (account_id, home_location)
+      SELECT account_id, location FROM manager_locations
+      ON CONFLICT (account_id) DO NOTHING
+    `);
 
     // ─── Employee Cap ────────────────────────────────────────────────────────────
 

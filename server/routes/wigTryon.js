@@ -271,11 +271,22 @@ function verifyProxySignature(rawQuery, secret) {
 }
 
 const MAX_SKEW_SEC = 300;
+// Shopify security advisory GHSA-r8hc-xqqh-wh38 (2026-12-17): a visitor can
+// add their own `logged_in_customer_id=…` (or another of Shopify's
+// parameters) to the URL; Shopify forwards it AND appends the real one, and
+// the signature still matches (repeated values are joined with ","). So a
+// request that carries any of Shopify's own parameters more than once is
+// refused — otherwise someone could act as another customer.
+const PROXY_SECURITY_PARAMS = ['shop', 'path_prefix', 'timestamp', 'signature', 'logged_in_customer_id'];
 
 proxyRouter.use((req, res, next) => {
   const raw = (req.originalUrl.split('?')[1]) || '';
   if (!verifyProxySignature(raw, process.env.SHOPIFY_API_SECRET)) {
     return res.status(401).json({ error: 'Invalid signature' });
+  }
+  const rawParams = new URLSearchParams(raw);
+  if (PROXY_SECURITY_PARAMS.some(k => rawParams.getAll(k).length > 1)) {
+    return res.status(401).json({ error: 'Invalid request' });
   }
   const ts = parseInt(req.query.timestamp, 10);
   if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) > MAX_SKEW_SEC) {

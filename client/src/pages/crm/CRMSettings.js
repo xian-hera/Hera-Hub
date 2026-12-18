@@ -171,6 +171,10 @@ function CRMSettings() {
             <Button size="large" fullWidth onClick={openSyncModal}>
               Sync Employees from Connecteam
             </Button>
+            {/* Store Accounts (2026-12-18, Hera) — which store each Shopify account may use, see claude/STORE_ACCESS_BY_ACCOUNT.md */}
+            <Button size="large" fullWidth onClick={() => navigate('/crm/settings/store-accounts')}>
+              Store Accounts
+            </Button>
             <Button size="large" fullWidth tone="critical" onClick={handleLogout}>
               Log out
             </Button>

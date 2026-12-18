@@ -32,6 +32,15 @@ async function getAccountId(req) {
     if (!shopify) return null;
     const payload = await shopify.session.decodeSessionToken(match[1]);
     if (!payload || payload.sub === undefined || payload.sub === null || payload.sub === '') return null;
+    // Admin tokens only (Shopify app security update, 2026-12-09):
+    // decodeSessionToken() checks the signature, times and audience, but
+    // checkout / customer-account extension tokens pass those too. An admin
+    // token has dest = the store origin and iss = dest + "/admin".
+    const dest = String(payload.dest || '');
+    if (!/^https:\/\/[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(dest) || payload.iss !== `${dest}/admin`) {
+      console.warn('[account] session token rejected: not an admin token');
+      return null;
+    }
     return String(payload.sub);
   } catch (e) {
     // Don't log e.message: shopify-api puts the whole token in it.

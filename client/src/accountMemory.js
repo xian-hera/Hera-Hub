@@ -132,20 +132,28 @@ export async function logoutPin(pinKey) {
 // manager page can read it synchronously with getManagerLocation() — the
 // same way they used to read localStorage.
 
-let locationState = { loaded: false, identified: false, location: '' };
+// Store access (2026-12-18, Hera): accountId, isSuper, allowed (null = may
+// choose any store; otherwise the only stores this account may switch
+// between). Not identified → no restriction (old behaviour).
+let locationState = { loaded: false, identified: false, location: '', accountId: null, isSuper: false, allowed: null };
 let locationPromise = null;
 
-export function loadManagerLocation() {
+export function loadManagerLocation(force = false) {
+  if (force) locationPromise = null;
   if (!locationPromise) {
     locationPromise = (async () => {
       const data = await accountJson('/api/account-memory/location');
       if (data && data.identified) {
         const loc = data.location || '';
-        locationState = { loaded: true, identified: true, location: loc };
+        locationState = {
+          loaded: true, identified: true, location: loc,
+          accountId: data.accountId || null, isSuper: !!data.isSuper,
+          allowed: Array.isArray(data.allowed) ? data.allowed : null,
+        };
         // Mirror into localStorage so the fallback stays in step.
         if (loc) lsSet(MANAGER_LOCATION_KEY, loc);
       } else {
-        locationState = { loaded: true, identified: false, location: lsGet(MANAGER_LOCATION_KEY) || '' };
+        locationState = { loaded: true, identified: false, location: lsGet(MANAGER_LOCATION_KEY) || '', accountId: null, isSuper: false, allowed: null };
       }
       return locationState;
     })();
@@ -164,20 +172,41 @@ export function isManagerLocationLoaded() {
   return locationState.loaded;
 }
 
+// Store access for the Store home location pill (2026-12-18).
+// → { identified, accountId, isSuper, allowed }
+export function getLocationAccess() {
+  const { identified, accountId, isSuper, allowed } = locationState;
+  return { identified, accountId, isSuper, allowed };
+}
+
 export function isManagerLocationFromAccount() {
   return locationState.loaded && locationState.identified;
 }
 
 // Manager Home → Confirm. Saves for the account (overwrite) and this device.
+// Store access (2026-12-18): a store this account may not use is refused by
+// the server (403) → returns false and nothing changes; after a save the
+// account's access is reloaded (its first choice makes that store its
+// fixed store).
 export async function saveManagerLocation(location) {
+  let data = null;
+  let refused = false;
+  try {
+    const res = await fetchWithAccount('/api/account-memory/location', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ location }),
+    });
+    refused = res.status === 403;
+    data = res.ok ? await res.json() : null;
+  } catch (e) { data = null; }
+  if (refused) return false;
   lsSet(MANAGER_LOCATION_KEY, location);
   locationState = { ...locationState, loaded: true, location };
-  const data = await accountJson('/api/account-memory/location', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ location }),
-  });
-  if (data && data.identified) locationState = { ...locationState, identified: true };
+  if (data && data.identified) {
+    locationState = { ...locationState, identified: true };
+    await loadManagerLocation(true);
+  }
   return !!(data && data.success);
 }
 
