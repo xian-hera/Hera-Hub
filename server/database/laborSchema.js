@@ -7,6 +7,7 @@
 //   labor_period_runs  one row per calculated period: when, complete or not,
 //                      and diagnostics (hours that could not be given to a
 //                      store, hours without a pay rate, warnings).
+//                      staff = [{ id, name }] for the Head Count column.
 //   app_settings 'labor_settings'  { anchorDate: 'YYYY-MM-DD', factor: 1 }
 async function ensureLaborTables(client) {
   await client.query(`
@@ -29,6 +30,9 @@ async function ensureLaborTables(client) {
       diagnostics   JSONB
     )
   `);
+  // Head Count (2026-12-18, Hera): the employees who worked / were paid at
+  // the store in the period — [{ id, name }]. NULL on rows calculated before.
+  await client.query('ALTER TABLE labor_period_rows ADD COLUMN IF NOT EXISTS staff JSONB');
 }
 
 module.exports = { ensureLaborTables };

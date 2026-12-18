@@ -26,4 +26,4 @@ export function fmtDateTime(ts) {
   } catch (e) { return ''; }
 }
 
-export const METRIC_HELP = 'Labor % = Labor cost ÷ Net sales (lower is better) · SPLH = Net sales ÷ labor hours (higher is better)';
+export const METRIC_HELP = 'Labor % (lower is better) = Labor cost ÷ Net sales · SPLH (higher is better) = Net sales ÷ labor hours';

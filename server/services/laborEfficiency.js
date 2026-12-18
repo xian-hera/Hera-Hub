@@ -192,7 +192,7 @@ function recordSeconds(rec) {
 function computeLabor({ timesheets, jobs, payRates, employees }) {
   const stores = new Map();
   const bucket = (s) => {
-    if (!stores.has(s)) stores.set(s, { wage: 0, hours: 0, unpaidHours: 0 });
+    if (!stores.has(s)) stores.set(s, { wage: 0, hours: 0, unpaidHours: 0, users: new Set() });
     return stores.get(s);
   };
   const diag = { unassignedHours: 0, unassignedCost: 0, unassignedUsers: [], hqHours: 0, salariedUsers: 0, sources: { job: 0, clock: 0, branch: 0 } };
@@ -229,6 +229,7 @@ function computeLabor({ timesheets, jobs, payRates, employees }) {
       const b = bucket(s);
       const h = hours / real.length;
       b.hours += h;
+      if (h > 0) b.users.add(uid); // Head Count
       if (sal) {
         if (!salariedHours.has(uid)) salariedHours.set(uid, new Map());
         const m = salariedHours.get(uid);
@@ -296,7 +297,7 @@ function computeLabor({ timesheets, jobs, payRates, employees }) {
       shares = list.map(s => [s, 1 / list.length]);
     }
     diag.salariedUsers += 1;
-    shares.forEach(([s, f]) => { bucket(s).wage += cost * f; });
+    shares.forEach(([s, f]) => { const b = bucket(s); b.wage += cost * f; b.users.add(uid); });
   }
 
   diag.unassignedUsers = [...unassignedUsers.values()].map(u => ({ ...u, hours: round2(u.hours) }))
@@ -338,11 +339,14 @@ async function computePeriod(periodStart) {
     await client.query('BEGIN');
     await client.query('DELETE FROM labor_period_rows WHERE period_start = $1', [start]);
     for (const loc of names) {
-      const b = stores.get(loc) || { wage: 0, hours: 0, unpaidHours: 0 };
+      const b = stores.get(loc) || { wage: 0, hours: 0, unpaidHours: 0, users: new Set() };
+      // Head Count: distinct employees who worked / were paid here (names from Employee Cap)
+      const staff = [...b.users].map(id => ({ id, name: (employees.get(id) && employees.get(id).name) || `Connecteam user ${id}` }))
+        .sort((x, y) => x.name.localeCompare(y.name));
       await client.query(
-        `INSERT INTO labor_period_rows (period_start, location, wage_cost, hours, net_sales, unpaid_hours)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [start, loc, round2(b.wage), round2(b.hours), round2(sales.get(loc) || 0), round2(b.unpaidHours)]
+        `INSERT INTO labor_period_rows (period_start, location, wage_cost, hours, net_sales, unpaid_hours, staff)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [start, loc, round2(b.wage), round2(b.hours), round2(sales.get(loc) || 0), round2(b.unpaidHours), JSON.stringify(staff)]
       );
     }
     const diagnostics = {
@@ -411,6 +415,9 @@ function metrics(row, factor) {
     hours: round2(hours),
     netSales: round2(sales),
     unpaidHours: round2(num(row.unpaid_hours)),
+    // Head Count (null = calculated before the column existed)
+    staff: Array.isArray(row.staff) ? row.staff : null,
+    headCount: Array.isArray(row.staff) ? row.staff.length : null,
     laborPct: sales > 0 ? Math.round((cost / sales) * 10000) / 100 : null,
     splh: hours > 0 ? round2(sales / hours) : null,
   };
@@ -429,7 +436,7 @@ async function listPeriods({ count = 6, location = null, completeOnly = false } 
      FROM labor_period_runs WHERE period_start = ANY($1::date[])`, [starts]
   )).rows;
   const rows = (await pool.query(
-    `SELECT to_char(period_start, 'YYYY-MM-DD') AS period_start, location, wage_cost, hours, net_sales, unpaid_hours
+    `SELECT to_char(period_start, 'YYYY-MM-DD') AS period_start, location, wage_cost, hours, net_sales, unpaid_hours, staff
      FROM labor_period_rows WHERE period_start = ANY($1::date[]) ${location ? 'AND location = $2' : ''}
      ORDER BY location`, location ? [starts, location] : [starts]
   )).rows;
@@ -442,6 +449,13 @@ async function listPeriods({ count = 6, location = null, completeOnly = false } 
       const list = rows.filter(r => r.period_start === st).map(r => metrics(r, factor));
       const tot = list.reduce((a, r) => ({ wage_cost: a.wage_cost + r.wageCost, hours: a.hours + r.hours, net_sales: a.net_sales + r.netSales, unpaid_hours: a.unpaid_hours + r.unpaidHours }),
         { wage_cost: 0, hours: 0, net_sales: 0, unpaid_hours: 0 });
+      // Total Head Count: distinct people across the stores (someone in two stores counts once)
+      let totalStaff = null;
+      if (list.length && list.every(r => r.staff)) {
+        const byId = new Map();
+        list.forEach(r => r.staff.forEach(x => byId.set(String(x.id), x)));
+        totalStaff = [...byId.values()].sort((x, y) => String(x.name).localeCompare(String(y.name)));
+      }
       return {
         start: st,
         end,
@@ -449,7 +463,7 @@ async function listPeriods({ count = 6, location = null, completeOnly = false } 
         calculatedAt: run ? run.computed_at : null,
         diagnostics: run && !location ? run.diagnostics : null,
         rows: list,
-        total: run && list.length ? { ...metrics({ ...tot, location: 'Total' }, factor) } : null,
+        total: run && list.length ? { ...metrics({ ...tot, location: 'Total', staff: totalStaff }, factor) } : null,
       };
     }),
   };

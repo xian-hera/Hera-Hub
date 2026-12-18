@@ -4,7 +4,7 @@
 // Labor % and SPLH. Settings: period start date + factor.
 import React, { useState, useEffect, useCallback } from 'react';
 import {
-  Page, Card, BlockStack, InlineStack, Text, Button, Banner, Spinner, Badge, Modal, TextField,
+  Page, Card, BlockStack, InlineStack, Text, Button, Banner, Spinner, Badge, Modal, TextField, Tooltip,
 } from '@shopify/polaris';
 import { useNavigate } from 'react-router-dom';
 import { periodLabel, fmtMoney, fmtHours, fmtPct, fmtMoney2, fmtDateTime, METRIC_HELP } from './laborShared';
@@ -21,6 +21,21 @@ async function api(method, url, body) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
+}
+
+// Head Count (2026-12-18, Hera): distinct employees who worked / were paid;
+// hover → the names, one per line. "—" until the period is recalculated.
+function HeadCount({ staff }) {
+  if (!staff) return <span title="Recalculate this period to see the Head Count">—</span>;
+  if (!staff.length) return <span>0</span>;
+  return (
+    <Tooltip
+      width="wide"
+      content={<div style={{ maxHeight: 360, overflowY: 'auto', textAlign: 'left' }}>{staff.map(x => <div key={x.id}>{x.name}</div>)}</div>}
+    >
+      <span style={{ borderBottom: '1px dotted #8a8a8a', cursor: 'default' }}>{staff.length}</span>
+    </Tooltip>
+  );
 }
 
 function PeriodCard({ p, onRecalc, busy }) {
@@ -54,6 +69,7 @@ function PeriodCard({ p, onRecalc, busy }) {
                   <th style={{ ...TH, textAlign: 'left' }}>Store</th>
                   <th style={TH}>Labor cost</th>
                   <th style={TH}>Hours</th>
+                  <th style={TH}>Head Count</th>
                   <th style={TH}>Net sales</th>
                   <th style={TH}>Labor %</th>
                   <th style={TH}>SPLH</th>
@@ -65,6 +81,7 @@ function PeriodCard({ p, onRecalc, busy }) {
                     <td style={{ ...TD, textAlign: 'left', fontWeight: 600 }}>{r.location}</td>
                     <td style={TD}>{fmtMoney(r.laborCost)}</td>
                     <td style={TD}>{fmtHours(r.hours)}{r.unpaidHours > 0 && <span title="Hours with no pay rate in Connecteam" style={{ color: '#b98900' }}> *</span>}</td>
+                    <td style={TD}><HeadCount staff={r.staff} /></td>
                     <td style={TD}>{fmtMoney(r.netSales)}</td>
                     <td style={{ ...TD, fontWeight: 600 }}>{fmtPct(r.laborPct)}</td>
                     <td style={TD}>{fmtMoney2(r.splh)}</td>
@@ -75,6 +92,7 @@ function PeriodCard({ p, onRecalc, busy }) {
                     <td style={{ ...TD, textAlign: 'left', fontWeight: 700 }}>Total</td>
                     <td style={{ ...TD, fontWeight: 700 }}>{fmtMoney(p.total.laborCost)}</td>
                     <td style={{ ...TD, fontWeight: 700 }}>{fmtHours(p.total.hours)}</td>
+                    <td style={{ ...TD, fontWeight: 700 }}><HeadCount staff={p.total.staff} /></td>
                     <td style={{ ...TD, fontWeight: 700 }}>{fmtMoney(p.total.netSales)}</td>
                     <td style={{ ...TD, fontWeight: 700 }}>{fmtPct(p.total.laborPct)}</td>
                     <td style={{ ...TD, fontWeight: 700 }}>{fmtMoney2(p.total.splh)}</td>
