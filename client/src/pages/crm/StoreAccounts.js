@@ -42,9 +42,11 @@ function StoreAccounts() {
   const [saving, setSaving] = useState(false);
   const [editError, setEditError] = useState('');
 
-  const load = useCallback(async () => {
-    try { setData(await api('GET', '/api/account-memory/store-access')); } catch (e) { setError(e.message); }
+  const load = useCallback(async (refresh = false) => {
+    try { setData(await api('GET', `/api/account-memory/store-access${refresh ? '?refresh=1' : ''}`)); } catch (e) { setError(e.message); }
   }, []);
+  // Names come from each account's own session (2026-12-18) — see
+  // noteStaffFromSession in server/routes/accountMemory.js.
   useEffect(() => { load(); }, [load]);
 
   const addSuper = async () => {
@@ -75,9 +77,13 @@ function StoreAccounts() {
   }));
 
   return (
-    <Page title="Store Accounts" backAction={{ onAction: () => navigate('/crm/settings') }}>
+    <Page
+      title="Store Accounts"
+      backAction={{ onAction: () => navigate('/crm/settings') }}
+    >
       <BlockStack gap="400">
         {error && <Banner tone="critical" onDismiss={() => setError('')}>{error}</Banner>}
+        {data && data.nameError && <Banner tone="warning">{data.nameError}</Banner>}
         <Card>
           <BlockStack gap="200">
             <Text>
@@ -109,6 +115,7 @@ function StoreAccounts() {
                 <thead>
                   <tr>
                     <th style={TH}>Account ID</th>
+                    <th style={TH}>Shopify account</th>
                     <th style={TH}>Note</th>
                     <th style={TH}>Store</th>
                     <th style={TH}>Extra stores</th>
@@ -123,6 +130,14 @@ function StoreAccounts() {
                       <td style={TD}>
                         {a.accountId}
                         {data.me === a.accountId && <span style={{ color: '#6d7175' }}> (you)</span>}
+                      </td>
+                      <td style={TD}>
+                        {a.staffName ? (
+                          <>
+                            <div style={{ fontWeight: 600 }}>{a.staffName}</div>
+                            {a.staffEmail && <div style={{ color: '#6d7175', fontSize: 12 }}>{a.staffEmail}</div>}
+                          </>
+                        ) : <span style={{ color: '#8a8a8a' }}>Shown after the account opens the Hub</span>}
                       </td>
                       <td style={TD}>{a.note || <span style={{ color: '#8a8a8a' }}>—</span>}</td>
                       <td style={TD}>
@@ -148,7 +163,7 @@ function StoreAccounts() {
         <Modal
           open
           onClose={() => setEdit(null)}
-          title={`Account ${edit.accountId}`}
+          title={`Account ${edit.accountId}${edit.staffName ? ` — ${edit.staffName}` : ''}`}
           primaryAction={{ content: 'Save', onAction: save, loading: saving, disabled: saving }}
           secondaryActions={[{ content: 'Cancel', onAction: () => setEdit(null) }]}
         >

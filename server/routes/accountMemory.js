@@ -16,7 +16,51 @@
 const express = require('express');
 const router = express.Router();
 const { pool } = require('../database/init');
-const { getAccountId } = require('../accountAuth');
+const { getAccountId, getAccountInfo } = require('../accountAuth');
+
+// ── Shopify staff name / email (2026-12-18, Hera) ───────────────────────────
+// The read_users scope (look up any staff member by ID) can't be deployed
+// without Shopify Support, so the name is taken from the account's own
+// session: its ID token is exchanged for an online access token, whose
+// response carries associated_user { first_name, last_name, email }. No new
+// scope needed. Done in the background when the account opens the Store page
+// or a PIN section, at most once a week per account; the online token itself
+// is not kept.
+const STAFF_RECHECK_DAYS = 7;
+async function noteStaffFromSession(info) {
+  try {
+    if (!info || !info.token || !info.shop) return;
+    const r = await pool.query(
+      `SELECT 1 FROM store_access WHERE account_id = $1 AND staff_name IS NOT NULL
+         AND staff_checked_at > NOW() - make_interval(days => $2::int)`, [info.accountId, STAFF_RECHECK_DAYS]
+    );
+    if (r.rows.length) return;
+    const res = await fetch(`https://${info.shop}/admin/oauth/access_token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        client_id: process.env.SHOPIFY_API_KEY,
+        client_secret: process.env.SHOPIFY_API_SECRET,
+        grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+        subject_token: info.token,
+        subject_token_type: 'urn:ietf:params:oauth:token-type:id_token',
+        requested_token_type: 'urn:shopify:params:oauth:token-type:online-access-token',
+      }),
+    });
+    if (!res.ok) { console.warn(`[account-memory] staff name: token exchange ${res.status}`); return; }
+    const u = (await res.json()).associated_user || {};
+    const name = [u.first_name, u.last_name].filter(Boolean).join(' ').trim() || null;
+    await pool.query(
+      `INSERT INTO store_access (account_id, staff_name, staff_email, staff_checked_at) VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (account_id) DO UPDATE SET staff_name = EXCLUDED.staff_name, staff_email = EXCLUDED.staff_email,
+         staff_checked_at = NOW()`,
+      [info.accountId, name, u.email || null]
+    );
+  } catch (e) {
+    // never log the token
+    console.warn('[account-memory] staff name not read:', e && e.name);
+  }
+}
 
 // Same keys as VALID_PIN_KEYS in routes/settings.js (kept separate to avoid
 // a require cycle — settings.js requires this file).
@@ -62,8 +106,10 @@ router.get('/pin-status', async (req, res) => {
   try {
     const { key } = req.query;
     if (!PIN_KEYS.includes(key)) return res.status(400).json({ error: 'Invalid key' });
-    const accountId = await getAccountId(req);
+    const info = await getAccountInfo(req);
+    const accountId = info ? info.accountId : null;
     if (!accountId) return res.json({ identified: false, verified: false });
+    noteStaffFromSession(info); // staff name for Store Accounts (background)
     const { rows } = await pool.query(
       `SELECT 1 FROM pin_sessions WHERE account_id = $1 AND pin_key = $2 AND expires_at > NOW()`,
       [accountId, key]
@@ -123,8 +169,10 @@ async function getAccess(accountId) {
 // otherwise the only stores it may switch between.
 router.get('/location', async (req, res) => {
   try {
-    const accountId = await getAccountId(req);
+    const info = await getAccountInfo(req);
+    const accountId = info ? info.accountId : null;
     if (!accountId) return res.json({ identified: false, location: '' });
+    noteStaffFromSession(info); // staff name for Store Accounts (background)
     const access = await getAccess(accountId);
     pool.query(
       `INSERT INTO store_access (account_id, last_seen_at) VALUES ($1, NOW())
@@ -175,21 +223,66 @@ router.put('/location', async (req, res) => {
 // GET  /store-access              → { me, accounts: [...] }
 // POST /store-access { accountId, isSuper, note }   add an account by ID (e.g. a super user)
 // PUT  /store-access/:accountId { homeLocation, extraLocations, isSuper, note }
+// Shopify staff name / email by account ID (2026-12-18, Hera). The session
+// token's `sub` is the staff member's ID. Needs the read_users scope (Plus
+// store). Saved in store_access; returns an error text instead of throwing.
+// NOT CALLED at the moment: `shopify app deploy` refuses read_users until
+// Shopify Support enables it for the app. Kept for when it is enabled.
+async function lookupStaffNames(accountIds) {
+  const ids = [...new Set(accountIds.map(String).filter(id => /^\d{1,20}$/.test(id)))];
+  if (!ids.length) return { updated: 0, error: null };
+  const { gql } = require('../services/shopifyGql');
+  let updated = 0;
+  try {
+    for (let i = 0; i < ids.length; i += 25) {
+      const chunk = ids.slice(i, i + 25);
+      const q = `{ ${chunk.map((id, k) => `s${k}: staffMember(id: "gid://shopify/StaffMember/${id}") { name email exists }`).join(' ')} }`;
+      const data = await gql(q);
+      for (let k = 0; k < chunk.length; k++) {
+        const m = data && data[`s${k}`];
+        await pool.query(
+          `INSERT INTO store_access (account_id, staff_name, staff_email, staff_checked_at) VALUES ($1, $2, $3, NOW())
+           ON CONFLICT (account_id) DO UPDATE SET staff_name = EXCLUDED.staff_name, staff_email = EXCLUDED.staff_email,
+             staff_checked_at = NOW()`,
+          [chunk[k], m ? (m.name || null) : null, m ? (m.email || null) : null]
+        );
+        if (m) updated += 1;
+      }
+    }
+    return { updated, error: null };
+  } catch (e) {
+    const msg = /read_users|access denied/i.test(e.message)
+      ? 'Shopify did not allow reading staff names yet (the read_users permission is needed).'
+      : `Staff names not read: ${e.message}`;
+    console.error('[account-memory] staff lookup failed:', e.message);
+    return { updated, error: msg };
+  }
+}
+
 const cleanLocs = (v) => [...new Set((Array.isArray(v) ? v : []).map(x => String(x).trim()).filter(x => x && x.length <= 64))];
 
 router.get('/store-access', async (req, res) => {
   try {
-    const me = await getAccountId(req);
+    const info = await getAccountInfo(req);
+    const me = info ? info.accountId : null;
+    if (info) await noteStaffFromSession(info); // your own name right away
+    // Names come from each account's own session (noteStaffFromSession).
+    // lookupStaffNames (read_users) is not called: the scope can't be
+    // deployed without Shopify Support (2026-12-18).
+    const lookup = { error: null };
     const { rows } = await pool.query(
       `SELECT a.account_id, a.home_location, a.extra_locations, a.is_super, a.note, a.last_seen_at,
+              a.staff_name, a.staff_email, a.staff_checked_at,
               m.location AS current_location
        FROM store_access a LEFT JOIN manager_locations m ON m.account_id = a.account_id
        ORDER BY a.is_super DESC, a.home_location NULLS LAST, a.account_id`
     );
     res.json({
       me: me || null,
+      nameError: lookup.error || null,
       accounts: rows.map(r => ({
         accountId: r.account_id, homeLocation: r.home_location || '', extraLocations: r.extra_locations || [],
+        staffName: r.staff_name || '', staffEmail: r.staff_email || '', staffChecked: !!r.staff_checked_at,
         isSuper: !!r.is_super, note: r.note || '', lastSeenAt: r.last_seen_at, currentLocation: r.current_location || '',
       })),
     });

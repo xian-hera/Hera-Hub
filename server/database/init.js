@@ -333,6 +333,11 @@ const initDatabase = async () => {
         updated_at      TIMESTAMPTZ DEFAULT NOW()
       )
     `);
+    // Shopify staff name / email of the account (2026-12-18, Hera), looked up
+    // by ID with the Admin API (read_users scope) for Store Accounts.
+    await client.query(`ALTER TABLE store_access ADD COLUMN IF NOT EXISTS staff_name TEXT`);
+    await client.query(`ALTER TABLE store_access ADD COLUMN IF NOT EXISTS staff_email TEXT`);
+    await client.query(`ALTER TABLE store_access ADD COLUMN IF NOT EXISTS staff_checked_at TIMESTAMPTZ`);
     // Every account's current store becomes its fixed store (once; an account
     // that already has a store_access row is left alone).
     await client.query(`

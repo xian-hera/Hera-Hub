@@ -24,6 +24,13 @@
 const { getShopify } = require('./shopify');
 
 async function getAccountId(req) {
+  const info = await getAccountInfo(req);
+  return info ? info.accountId : null;
+}
+
+// Same check, plus what token exchange needs (2026-12-18, Store Accounts
+// staff names): { accountId, token, shop } or null.
+async function getAccountInfo(req) {
   try {
     const header = req.headers.authorization || '';
     const match = /^Bearer\s+(.+)$/i.exec(header);
@@ -41,7 +48,7 @@ async function getAccountId(req) {
       console.warn('[account] session token rejected: not an admin token');
       return null;
     }
-    return String(payload.sub);
+    return { accountId: String(payload.sub), token: match[1], shop: dest.replace(/^https:\/\//, '') };
   } catch (e) {
     // Don't log e.message: shopify-api puts the whole token in it.
     console.warn('[account] session token rejected:', e && e.name);
@@ -49,4 +56,4 @@ async function getAccountId(req) {
   }
 }
 
-module.exports = { getAccountId };
+module.exports = { getAccountId, getAccountInfo };
