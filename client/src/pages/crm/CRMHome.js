@@ -87,6 +87,10 @@ function CRMHome() {
               <Button size="large" fullWidth onClick={() => navigate('/crm/cash-payments')}>
                 Cash Payments
               </Button>
+              {/* Labor Efficiency (2026-12-18, Hera) — Connecteam wages vs POS sales, see claude/LABOR_EFFICIENCY_SPEC.md */}
+              <Button size="large" fullWidth onClick={() => navigate('/crm/labor-efficiency')}>
+                Labor Efficiency
+              </Button>
             </BlockStack>
           </Layout.Section>
         </Layout>

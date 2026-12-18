@@ -65,6 +65,9 @@ const CashPaymentsShell = lazyWithReload(() => import(/* webpackChunkName: "crm"
 const CashCollect = lazyWithReload(() => import(/* webpackChunkName: "crm" */ './pages/crm/cashPayments/CashCollect'));
 const CashAudit = lazyWithReload(() => import(/* webpackChunkName: "crm" */ './pages/crm/cashPayments/CashAudit'));
 const CashSettings = lazyWithReload(() => import(/* webpackChunkName: "crm" */ './pages/crm/cashPayments/CashSettings'));
+// Operation › Labor Efficiency + Store › Labor Efficiency (2026-12-18, Hera — claude/LABOR_EFFICIENCY_SPEC.md)
+const LaborEfficiency = lazyWithReload(() => import(/* webpackChunkName: "crm" */ './pages/crm/LaborEfficiency'));
+const ManagerLaborEfficiency = lazyWithReload(() => import(/* webpackChunkName: "manager" */ './pages/manager/ManagerLaborEfficiency'));
 // Online — new section split out of CRM/Growth (2026-09-21, Hera): Birthday
 // Reward + Influencer Management, moved here from ./pages/crm, gated by
 // their own online_pin instead of crm_pin. See pages/online/OnlineHome.js.
@@ -237,6 +240,7 @@ function App() {
           <Route path="/manager/stock-losses" element={<ManagerLocationGate><ManagerStockLosses /></ManagerLocationGate>} />
           <Route path="/manager/wig-demo" element={<ManagerLocationGate><ManagerWigDemo /></ManagerLocationGate>} />
           <Route path="/manager/store-supply" element={<ManagerLocationGate><ManagerStoreSupply /></ManagerLocationGate>} />
+          <Route path="/manager/labor-efficiency" element={<ManagerLocationGate><ManagerLaborEfficiency /></ManagerLocationGate>} />
           <Route path="/manager/restock-plan" element={<ManagerLocationGate><ManagerRestockTasks /></ManagerLocationGate>} />
           <Route path="/manager/restock-plan/:taskId" element={<ManagerLocationGate><ManagerRestockPlan /></ManagerLocationGate>} />
           <Route path="/manager/label-print" element={<ManagerLocationGate><ManagerLabelPrintTasks /></ManagerLocationGate>} />
@@ -254,6 +258,7 @@ function App() {
           <Route path="/crm/hairdressers/settle-commissions" element={<SettleCommissions />} />
           <Route path="/crm/hairdressers/:id" element={<HairdresserDetail />} />
           <Route path="/crm/employee-cap" element={<EmployeeCap />} />
+          <Route path="/crm/labor-efficiency" element={<LaborEfficiency />} />
           <Route path="/crm/cash-payments" element={<CashPaymentsShell tab="collect">{(p) => <CashCollect {...p} />}</CashPaymentsShell>} />
           <Route path="/crm/cash-payments/audit" element={<CashPaymentsShell tab="audit">{(p) => <CashAudit {...p} />}</CashPaymentsShell>} />
           <Route path="/crm/cash-payments/settings" element={<CashPaymentsShell tab="settings">{(p) => <CashSettings {...p} />}</CashPaymentsShell>} />

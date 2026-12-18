@@ -15,6 +15,7 @@ const { startPriceChangeScheduler } = require('./jobs/priceChangeScheduler'); //
 const { startCashPaymentsScheduler } = require('./jobs/cashPaymentsScheduler'); // Operation › Cash Payments, 2026-11-19
 const { startWigTryonSalesScheduler } = require('./jobs/wigTryonSalesScheduler'); // Online › Wig Try-on › Sale report, 2026-11-23
 const { startGmroiScheduler } = require('./jobs/gmroiScheduler'); // Purchasing › GMROI, 2026-12-07
+const { startLaborScheduler } = require('./jobs/laborScheduler'); // Operation › Labor Efficiency, 2026-12-18
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -60,6 +61,7 @@ app.use('/api/account-memory', require('./routes/accountMemory').router);
 app.use('/api/user-groups', require('./routes/userGroups'));
 app.use('/api/employees', require('./routes/employees'));
 app.use('/api/cash-payments', require('./routes/cashPayments')); // Operation › Cash Payments, 2026-11-19
+app.use('/api/labor', require('./routes/labor')); // Operation › Labor Efficiency, 2026-12-18 — claude/LABOR_EFFICIENCY_SPEC.md
 app.use('/api/po-suppliers', require('./routes/poSuppliers'));
 app.use('/api/po-invoices', require('./routes/poInvoices'));
 app.use('/api/po-settings', require('./routes/poSettings'));
@@ -137,6 +139,7 @@ const startServer = async () => {
     startCashPaymentsScheduler();
     startWigTryonSalesScheduler();
     startGmroiScheduler();
+    startLaborScheduler();
     app.listen(PORT, () => {
       console.log(`Server running on port ${PORT}`);
       console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);

@@ -276,6 +276,12 @@ function ManagerHome() {
               Store Supply
             </Button>
 
+            {/* Labor Efficiency (2026-12-18, Hera — claude/LABOR_EFFICIENCY_SPEC.md):
+                this store's last two complete two-week periods. */}
+            <Button size="large" fullWidth onClick={() => handleNavigate('/manager/labor-efficiency')}>
+              Labor Efficiency
+            </Button>
+
             {/* Employee Cap button removed 2026-11-13 (Hera): Store no longer
                 views or refreshes Employee Cap — that stays in Operation only. */}
 
