@@ -59,14 +59,10 @@ function PeriodCard({ p, quarter, onRecalc, busy }) {
       <BlockStack gap="300">
         <InlineStack align="space-between" blockAlign="center" wrap>
           <InlineStack gap="300" blockAlign="center">
-            <BlockStack gap="050">
-              {['MTL', 'NON_MTL'].map(a => (
-                <div key={a} style={{ display: 'flex', gap: 8, alignItems: 'baseline' }}>
-                  <span style={{ fontSize: 12, color: '#6d7175', width: 64 }}>{AREA_LABEL[a]}</span>
-                  <Text variant="headingMd" as="h3">{periodLabel(p.areas[a].start, p.areas[a].end)}</Text>
-                </div>
-              ))}
-            </BlockStack>
+            {/* One line, not bold (2026-12-21, Hera): "MTL | Nov 9 – Nov 22, 2026, Non-MTL | Nov 2 – Nov 15, 2026" */}
+            <Text as="h3" variant="bodyLg">
+              MTL | {periodLabel(p.areas.MTL.start, p.areas.MTL.end)}, Non-MTL | {periodLabel(p.areas.NON_MTL.start, p.areas.NON_MTL.end)}
+            </Text>
             {p.inProgress && <Badge tone="attention">In progress</Badge>}
           </InlineStack>
           <InlineStack gap="300" blockAlign="center">
@@ -203,8 +199,12 @@ function LaborEfficiency() {
     >
       <BlockStack gap="400">
         {error && <Banner tone="critical" onDismiss={() => setError('')}>{error}</Banner>}
-        <Text tone="subdued" variant="bodySm">
-          {METRIC_HELP}. {QUARTER_HELP}. Labor cost = Connecteam wages{data && data.settings.factor !== 1 ? ` × ${data.settings.factor}` : ''}. Net sales = POS sales of the store (online not included). HQ is not included. MTL stores and the other stores have their own pay periods; each card shows both date ranges.
+        {/* Intro, one statement per line (2026-12-21, Hera) */}
+        <Text as="div" tone="subdued" variant="bodySm">
+          <div>{METRIC_HELP}.</div>
+          <div>{QUARTER_HELP}.</div>
+          <div>Labor cost = Connecteam wages{data && data.settings.factor !== 1 ? ` × ${data.settings.factor}` : ''}.</div>
+          <div>Net sales = POS sales of the store (online not included).</div>
         </Text>
         {!data ? (
           <InlineStack align="center"><Spinner /></InlineStack>

@@ -30,7 +30,7 @@ export function fmtDateTime(ts) {
 
 // SPLH removed from both pages (2026-12-21, Hera).
 export const METRIC_HELP = 'Labor % (lower is better) = Labor cost ÷ Net sales';
-export const QUARTER_HELP = 'Quarter % = Labor % of the current calendar quarter to date (Jan–Mar, Apr–Jun, Jul–Sep, Oct–Dec; total labor cost ÷ total net sales). Hover (tap on a phone) to see the previous full quarter';
+export const QUARTER_HELP = 'Quarter % = Labor % of the current calendar quarter to date (total labor cost ÷ total net sales). Hover (tap on a phone) to see the previous full quarter';
 
 // Quarter % value (2026-12-21, Hera): the quarter-to-date %, and on hover
 // (mouse) or tap (phone) a small box with the previous full quarter.
