@@ -12,6 +12,11 @@
 //                      area: 'MTL' (stores MTL…) / 'NON_MTL' (the others) —
 //                      the two areas have their own period start dates.
 //                      labor_period_runs is no longer used (left in place).
+//   labor_quarter_rows (2026-12-21) per store per calendar quarter (Jan–Mar,
+//                      Apr–Jun, …): wage cost, hours, POS net sales — the
+//                      current quarter is "to date" (quarter start → today).
+//   labor_quarter_runs one row per calculated quarter (data_end = last day
+//                      included, is_complete = the quarter is over).
 //   app_settings 'labor_settings'  { mtlAnchor, nonMtlAnchor: 'YYYY-MM-DD', factor: 1 }
 //                      (before 2026-12-21: one anchorDate for every store)
 async function ensureLaborTables(client) {
@@ -48,6 +53,27 @@ async function ensureLaborTables(client) {
       computed_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       diagnostics   JSONB,
       PRIMARY KEY (area, period_start)
+    )
+  `);
+  // Quarter % (2026-12-21, Hera): calendar quarters, both areas together.
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS labor_quarter_rows (
+      quarter_start DATE NOT NULL,
+      location      TEXT NOT NULL,
+      wage_cost     NUMERIC(14,2) NOT NULL DEFAULT 0,
+      hours         NUMERIC(12,2) NOT NULL DEFAULT 0,
+      net_sales     NUMERIC(14,2) NOT NULL DEFAULT 0,
+      PRIMARY KEY (quarter_start, location)
+    )
+  `);
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS labor_quarter_runs (
+      quarter_start DATE PRIMARY KEY,
+      quarter_end   DATE NOT NULL,
+      data_end      DATE NOT NULL,
+      is_complete   BOOLEAN NOT NULL DEFAULT FALSE,
+      computed_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      diagnostics   JSONB
     )
   `);
   // Periods calculated before the split were for every store: copy them to

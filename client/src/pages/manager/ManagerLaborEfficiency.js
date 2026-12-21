@@ -1,10 +1,12 @@
 // Store › Labor Efficiency (2026-12-18, Hera — claude/LABOR_EFFICIENCY_SPEC.md).
 // This store's last complete two-week period and the one before it.
+// 2026-12-21 (Hera): SPLH removed; Quarter card = Labor % of the calendar
+// quarter to date, previous full quarter on hover / tap.
 import React, { useState, useEffect } from 'react';
 import { Page, Card, BlockStack, InlineStack, Text, Banner, Spinner } from '@shopify/polaris';
 import { useNavigate } from 'react-router-dom';
 import { getManagerLocation } from '../../accountMemory';
-import { periodLabel, fmtMoney, fmtHours, fmtPct, fmtMoney2, METRIC_HELP } from '../crm/laborShared';
+import { periodLabel, fmtMoney, fmtHours, fmtPct, METRIC_HELP, QUARTER_HELP, QuarterValue } from '../crm/laborShared';
 
 function Stat({ label, value, sub, big }) {
   return (
@@ -16,7 +18,7 @@ function Stat({ label, value, sub, big }) {
   );
 }
 
-// Change vs the previous period; for Labor % lower is better, for SPLH higher.
+// Change vs the previous period; for Labor % lower is better (unit '$' was for SPLH, no longer shown).
 function Change({ cur, prev, lowerIsBetter, unit }) {
   if (cur == null || prev == null) return null;
   const diff = cur - prev;
@@ -43,7 +45,6 @@ function PeriodBox({ title, p, prev }) {
         ) : (
           <InlineStack gap="600" wrap blockAlign="start">
             <Stat big label="Labor %" value={fmtPct(r.laborPct)} sub={q && <Change cur={r.laborPct} prev={q.laborPct} lowerIsBetter unit="%" />} />
-            <Stat big label="SPLH" value={fmtMoney2(r.splh)} sub={q && <Change cur={r.splh} prev={q.splh} unit="$" />} />
             <Stat label="Labor cost" value={fmtMoney(r.laborCost)} />
             <Stat label="Net sales" value={fmtMoney(r.netSales)} />
             <Stat label="Hours" value={fmtHours(r.hours)} />
@@ -83,7 +84,27 @@ function ManagerLaborEfficiency() {
           <>
             <PeriodBox title="Latest period" p={latest} prev={previous} />
             <PeriodBox title="Previous period" p={previous} />
-            <Text tone="subdued" variant="bodySm">{METRIC_HELP}. Net sales = this store&apos;s POS sales.</Text>
+            {data.quarter && (
+              <Card>
+                <BlockStack gap="200">
+                  <BlockStack gap="050">
+                    <Text variant="headingMd" as="h3">Quarter %</Text>
+                    <Text tone="subdued">
+                      Quarter to date: {periodLabel(data.quarter.current.start, data.quarter.current.dataEnd || data.quarter.current.start)}
+                    </Text>
+                  </BlockStack>
+                  {!data.quarter.current.calculatedAt ? (
+                    <Text tone="subdued">Not calculated yet.</Text>
+                  ) : (
+                    <div>
+                      <QuarterValue big quarter={data.quarter} pick={(qq) => qq.byLocation[location]} />
+                      <div style={{ marginTop: 4 }}><Text tone="subdued" variant="bodySm">Tap (or hover) to see the previous full quarter.</Text></div>
+                    </div>
+                  )}
+                </BlockStack>
+              </Card>
+            )}
+            <Text tone="subdued" variant="bodySm">{METRIC_HELP}. {QUARTER_HELP}. Net sales = this store&apos;s POS sales.</Text>
           </>
         )}
       </BlockStack>

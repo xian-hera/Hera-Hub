@@ -202,7 +202,9 @@ function recordSeconds(rec) {
  *   employees: Map userId → { name, branches }
  * → { stores: Map store → { wage, hours, unpaidHours }, diag }
  */
-function computeLabor({ timesheets, jobs, payRates, employees }) {
+// salaryShare = the part of a year the range covers, for salaried staff
+// (default one two-week period = 1/26; a quarter to date = days / 365).
+function computeLabor({ timesheets, jobs, payRates, employees, salaryShare = 1 / 26 }) {
   const stores = new Map();
   const bucket = (s) => {
     if (!stores.has(s)) stores.set(s, { wage: 0, hours: 0, unpaidHours: 0, users: new Set() });
@@ -293,7 +295,7 @@ function computeLabor({ timesheets, jobs, payRates, employees }) {
   }
 
   // Salaried: one period's salary, shared by clocked hours (else Branch).
-  const periodsPerYear = 26;
+  const periodsPerYear = 1 / salaryShare; // 26 for a two-week period
   for (const [uid, p] of payRates) {
     const sal = salaried(uid);
     if (!sal) continue;
@@ -322,6 +324,30 @@ function computeLabor({ timesheets, jobs, payRates, employees }) {
   return { stores, diag };
 }
 
+// Connecteam + Shopify for start..end (any length: the timesheet is read in
+// pieces of at most 45 days, Connecteam's limit) → computeLabor result.
+const TIMESHEET_MAX_DAYS = 45;
+async function gatherLabor(start, end, salaryShare) {
+  const warnings = [];
+  const [clocks, jobs, employees] = await Promise.all([listTimeClocks(), listJobs().catch(e => { warnings.push(`Jobs not read: ${e.message}`); return new Map(); }), branchesByUser()]);
+  let payRates = new Map();
+  try { payRates = await getPayRates(start, end); } catch (e) { warnings.push(`Pay rates not read (salaried staff not counted): ${e.message}`); }
+  const timesheets = [];
+  for (const clock of clocks) {
+    for (let from = start; from <= end; from = addDays(from, TIMESHEET_MAX_DAYS)) {
+      const to = addDays(from, TIMESHEET_MAX_DAYS - 1) < end ? addDays(from, TIMESHEET_MAX_DAYS - 1) : end;
+      try {
+        timesheets.push({ clock, users: await getTimesheet(clock.id, from, to) });
+      } catch (e) {
+        warnings.push(`Time clock "${clock.name}" (${from} – ${to}) not read: ${e.message}`);
+      }
+    }
+  }
+  const sales = await posNetSales(start, end);
+  const { stores, diag } = computeLabor({ timesheets, jobs, payRates, employees, salaryShare });
+  return { clocks, employees, sales, stores, diag, warnings };
+}
+
 // Calculate one period of one area (MTL / NON_MTL) and save it: only the
 // area's stores are written. Returns the run row.
 async function computePeriod(periodStart, area = 'MTL') {
@@ -329,21 +355,7 @@ async function computePeriod(periodStart, area = 'MTL') {
   const start = periodStart;
   const end = periodEndOf(start);
   const today = todayToronto();
-  const warnings = [];
-
-  const [clocks, jobs, employees] = await Promise.all([listTimeClocks(), listJobs().catch(e => { warnings.push(`Jobs not read: ${e.message}`); return new Map(); }), branchesByUser()]);
-  let payRates = new Map();
-  try { payRates = await getPayRates(start, end); } catch (e) { warnings.push(`Pay rates not read (salaried staff not counted): ${e.message}`); }
-  const timesheets = [];
-  for (const clock of clocks) {
-    try {
-      timesheets.push({ clock, users: await getTimesheet(clock.id, start, end) });
-    } catch (e) {
-      warnings.push(`Time clock "${clock.name}" not read: ${e.message}`);
-    }
-  }
-  const sales = await posNetSales(start, end);
-  const { stores, diag } = computeLabor({ timesheets, jobs, payRates, employees });
+  const { clocks, employees, sales, stores, diag, warnings } = await gatherLabor(start, end, 1 / 26);
 
   const names = new Set([...sales.keys(), ...stores.keys()].filter(loc => areaOf(loc) === area));
   names.delete(HQ);
@@ -388,6 +400,102 @@ async function computePeriod(periodStart, area = 'MTL') {
   }
 }
 
+// ─── Calendar quarters (Quarter %, 2026-12-21, Hera) ────────────────────────
+// Jan–Mar, Apr–Jun, Jul–Sep, Oct–Dec (Toronto dates), every store (both
+// areas) together. The current quarter is "to date": quarter start → today.
+function quarterStartOf(day) {
+  const [y, m] = day.split('-').map(Number);
+  return `${y}-${String(Math.floor((m - 1) / 3) * 3 + 1).padStart(2, '0')}-01`;
+}
+function quarterEndOf(qs) {
+  const [y, m] = qs.split('-').map(Number);
+  const nextY = m === 10 ? y + 1 : y;
+  const nextM = m === 10 ? 1 : m + 3;
+  return addDays(`${nextY}-${String(nextM).padStart(2, '0')}-01`, -1);
+}
+const prevQuarterStart = (qs) => quarterStartOf(addDays(qs, -1));
+
+async function computeQuarter(qs) {
+  const today = todayToronto();
+  const qEnd = quarterEndOf(qs);
+  const end = qEnd < today ? qEnd : today;
+  const days = dayDiff(end, qs) + 1;
+  const { sales, stores, diag, warnings } = await gatherLabor(qs, end, days / 365);
+  const names = new Set([...sales.keys(), ...stores.keys()]);
+  names.delete(HQ);
+  names.delete(UNASSIGNED);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('DELETE FROM labor_quarter_rows WHERE quarter_start = $1', [qs]);
+    for (const loc of names) {
+      const b = stores.get(loc) || { wage: 0, hours: 0 };
+      await client.query(
+        `INSERT INTO labor_quarter_rows (quarter_start, location, wage_cost, hours, net_sales) VALUES ($1, $2, $3, $4, $5)`,
+        [qs, loc, round2(b.wage), round2(b.hours), round2(sales.get(loc) || 0)]
+      );
+    }
+    await client.query(
+      `INSERT INTO labor_quarter_runs (quarter_start, quarter_end, data_end, is_complete, computed_at, diagnostics)
+       VALUES ($1, $2, $3, $4, NOW(), $5)
+       ON CONFLICT (quarter_start) DO UPDATE SET quarter_end = EXCLUDED.quarter_end, data_end = EXCLUDED.data_end,
+         is_complete = EXCLUDED.is_complete, computed_at = NOW(), diagnostics = EXCLUDED.diagnostics`,
+      [qs, qEnd, end, qEnd < today, JSON.stringify({ ...diag, warnings })]
+    );
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+// Current quarter to date, and the previous one: every night during the
+// first 15 days of a quarter (late edits), and whenever it is missing.
+async function runQuarters(label) {
+  const today = todayToronto();
+  const cur = quarterStartOf(today);
+  const prev = prevQuarterStart(cur);
+  try { await computeQuarter(cur); } catch (e) { console.error(`[labor] ${label}: quarter ${cur} failed:`, e.message); }
+  const havePrev = (await pool.query('SELECT 1 FROM labor_quarter_runs WHERE quarter_start = $1 AND is_complete', [prev])).rows.length > 0;
+  if (!havePrev || dayDiff(today, cur) < 15) {
+    try { await computeQuarter(prev); } catch (e) { console.error(`[labor] ${label}: quarter ${prev} failed:`, e.message); }
+  }
+}
+
+// { current, previous }: { start, end, dataEnd, calculatedAt, byLocation: { loc: { laborCost, netSales, laborPct } }, total }
+async function quarterSummary(factor, location = null) {
+  const cur = quarterStartOf(todayToronto());
+  const prev = prevQuarterStart(cur);
+  const runs = (await pool.query(
+    `SELECT to_char(quarter_start, 'YYYY-MM-DD') AS qs, to_char(data_end, 'YYYY-MM-DD') AS data_end, computed_at
+     FROM labor_quarter_runs WHERE quarter_start = ANY($1::date[])`, [[cur, prev]]
+  )).rows;
+  const rows = (await pool.query(
+    `SELECT to_char(quarter_start, 'YYYY-MM-DD') AS qs, location, wage_cost, net_sales
+     FROM labor_quarter_rows WHERE quarter_start = ANY($1::date[]) ${location ? 'AND location = $2' : ''}`,
+    location ? [[cur, prev], location] : [[cur, prev]]
+  )).rows;
+  const pct = (cost, sales) => (sales > 0 ? Math.round((cost / sales) * 10000) / 100 : null);
+  const one = (qs) => {
+    const run = runs.find(r => r.qs === qs);
+    const byLocation = {};
+    let tc = 0; let ts = 0;
+    rows.filter(r => r.qs === qs).forEach(r => {
+      const cost = num(r.wage_cost) * factor;
+      const sales = num(r.net_sales);
+      tc += cost; ts += sales;
+      byLocation[r.location] = { laborCost: round2(cost), netSales: round2(sales), laborPct: pct(cost, sales) };
+    });
+    return {
+      start: qs, end: quarterEndOf(qs), dataEnd: run ? run.data_end : null, calculatedAt: run ? run.computed_at : null,
+      byLocation, total: run ? { laborCost: round2(tc), netSales: round2(ts), laborPct: pct(tc, ts) } : null,
+    };
+  };
+  return { current: one(cur), previous: one(prev) };
+}
+
 // ─── Scheduled run ───────────────────────────────────────────────────────────
 // Current period + the last two complete ones (late edits / approvals), then
 // up to 6 older complete periods that were never calculated, back 26 periods.
@@ -416,6 +524,7 @@ async function runScheduled(label = 'run') {
         }
         console.log(`[labor] ${label}: ${area} ${starts.length} period(s) calculated`);
       }
+      await runQuarters(label);
     } finally {
       running = null;
     }
@@ -495,8 +604,48 @@ async function listPeriods({ area = 'MTL', count = 6, location = null, completeO
   };
 }
 
+// Operation page (2026-12-21, Hera): both areas in one list. Card i = the
+// i-th period back of each area (card 0 = both current periods); the stores
+// of each area use their own area's dates. + the quarter summary.
+async function listCombined({ count = 6 } = {}) {
+  const [mtl, non] = await Promise.all([
+    listPeriods({ area: 'MTL', count }),
+    listPeriods({ area: 'NON_MTL', count }),
+  ]);
+  const { factor } = mtl.settings;
+  const cards = mtl.periods.map((pm, i) => {
+    const pn = non.periods[i];
+    const list = [...pm.rows, ...pn.rows].sort((a, b) => a.location.localeCompare(b.location));
+    const tot = list.reduce((a, r) => ({ wage_cost: a.wage_cost + r.wageCost, hours: a.hours + r.hours, net_sales: a.net_sales + r.netSales, unpaid_hours: a.unpaid_hours + r.unpaidHours }),
+      { wage_cost: 0, hours: 0, net_sales: 0, unpaid_hours: 0 });
+    let totalStaff = null;
+    if (list.length && list.every(r => r.staff)) {
+      const byId = new Map();
+      list.forEach(r => r.staff.forEach(x => byId.set(String(x.id), x)));
+      totalStaff = [...byId.values()].sort((x, y) => String(x.name).localeCompare(String(y.name)));
+    }
+    const calculated = [pm.calculatedAt, pn.calculatedAt].filter(Boolean);
+    return {
+      index: i,
+      inProgress: pm.inProgress || pn.inProgress,
+      areas: {
+        MTL: { start: pm.start, end: pm.end, calculatedAt: pm.calculatedAt },
+        NON_MTL: { start: pn.start, end: pn.end, calculatedAt: pn.calculatedAt },
+      },
+      // oldest of the two (null if either area is not calculated yet)
+      calculatedAt: calculated.length === 2 ? calculated.sort((a, b) => new Date(a) - new Date(b))[0] : null,
+      partly: calculated.length === 1,
+      diagnostics: [pm.diagnostics && { area: 'MTL', ...pm.diagnostics }, pn.diagnostics && { area: 'NON_MTL', ...pn.diagnostics }].filter(Boolean),
+      rows: list,
+      total: list.length && calculated.length ? metrics({ ...tot, location: 'Total', staff: totalStaff }, factor) : null,
+    };
+  });
+  return { settings: mtl.settings, today: mtl.today, cards, quarter: await quarterSummary(factor) };
+}
+
 module.exports = {
   TIMEZONE, PERIOD_DAYS, isIsoDate, addDays, periodStartFor, periodEndOf, todayToronto,
   AREAS, areaOf, anchorFor,
   getSettings, saveSettings, storeCodeFrom, computeLabor, computePeriod, runScheduled, listPeriods,
+  listCombined, quarterSummary, computeQuarter, quarterStartOf, quarterEndOf, prevQuarterStart,
 };

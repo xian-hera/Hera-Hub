@@ -6,6 +6,9 @@
 //   GET  /periods?area=MTL|NON_MTL&count=6 → the area's current period + earlier ones (newest first)
 //   POST /recalc { start, area }  → calculate that period of that area now (Connecteam + Shopify)
 //   (2026-12-21: two pay-period areas — MTL stores / the others — each with its own start date)
+//   GET  /overview?count=6        → Operation page: both areas in one list (card i = i-th period back
+//                                   of each area) + quarter { current (to date), previous }
+//   GET  /store?location=…        → also carries quarter (that store only)
 //   POST /run                     → start the scheduled run now (background)
 //   GET  /store?location=MTL08    → the store's last two COMPLETE periods (Store page)
 const express = require('express');
@@ -27,6 +30,13 @@ router.get('/periods', async (req, res) => {
     const count = Math.max(1, Math.min(60, parseInt(req.query.count, 10) || 6));
     const area = L.AREAS.includes(req.query.area) ? req.query.area : 'MTL';
     res.json(await L.listPeriods({ area, count }));
+  } catch (e) { fail(res, e); }
+});
+
+router.get('/overview', async (req, res) => {
+  try {
+    const count = Math.max(1, Math.min(60, parseInt(req.query.count, 10) || 6));
+    res.json(await L.listCombined({ count }));
   } catch (e) { fail(res, e); }
 });
 
@@ -53,7 +63,8 @@ router.get('/store', async (req, res) => {
   try {
     const location = String(req.query.location || '').trim();
     if (!location) return res.status(400).json({ error: 'Missing location' });
-    res.json(await L.listPeriods({ count: 2, location, completeOnly: true }));
+    const data = await L.listPeriods({ count: 2, location, completeOnly: true });
+    res.json({ ...data, quarter: await L.quarterSummary(data.settings.factor, location) });
   } catch (e) { fail(res, e); }
 });
 

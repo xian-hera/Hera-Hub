@@ -2,14 +2,16 @@
 // Every store, per two-week period (newest first, the current one in
 // progress): Labor cost (Connecteam wages × factor), Hours, Net sales (POS),
 // Labor % and SPLH. Settings: period start date + factor.
-// 2026-12-21: two pay-period areas — MTL Area / Non-MTL tabs, each with its
-// own period start date (Settings).
+// 2026-12-21: two pay-period areas (MTL stores / the others), each with its
+// own period start date (Settings), shown together: card i = the i-th
+// period back of each area, title = both date ranges. SPLH removed; last
+// column Quarter % (calendar quarter to date, previous quarter on hover/tap).
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   Page, Card, BlockStack, InlineStack, Text, Button, Banner, Spinner, Badge, Modal, TextField, Tooltip,
 } from '@shopify/polaris';
 import { useNavigate } from 'react-router-dom';
-import { periodLabel, fmtMoney, fmtHours, fmtPct, fmtMoney2, fmtDateTime, METRIC_HELP } from './laborShared';
+import { periodLabel, fmtMoney, fmtHours, fmtPct, fmtDateTime, METRIC_HELP, QUARTER_HELP, QuarterValue } from './laborShared';
 
 const TH = { padding: '6px 8px', textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap', borderBottom: '1px solid #e1e3e5' };
 const TD = { padding: '6px 8px', textAlign: 'right', whiteSpace: 'nowrap', borderBottom: '1px solid #f1f1f1' };
@@ -40,26 +42,43 @@ function HeadCount({ staff }) {
   );
 }
 
-function PeriodCard({ p, onRecalc, busy }) {
-  const d = p.diagnostics || {};
+const AREA_LABEL = { MTL: 'MTL Area', NON_MTL: 'Non-MTL' };
+
+function PeriodCard({ p, quarter, onRecalc, busy }) {
+  // diagnostics of both areas (one list each)
+  const diags = p.diagnostics || [];
+  const unassignedHours = diags.reduce((a, d) => a + (d.unassignedHours || 0), 0);
+  const unassignedCost = diags.reduce((a, d) => a + (d.unassignedCost || 0), 0);
+  const unassignedUsers = diags.flatMap(d => (d.unassignedUsers || []).map(u => ({ ...u, area: d.area })));
+  const warnings = diags.flatMap(d => (d.warnings || []).map(w => `${AREA_LABEL[d.area]}: ${w}`));
+  const d = { unassignedHours, unassignedCost, unassignedUsers, warnings };
   const unpaid = p.total ? p.total.unpaidHours : 0;
+  const shown = p.calculatedAt || p.partly;
   return (
     <Card>
       <BlockStack gap="300">
         <InlineStack align="space-between" blockAlign="center" wrap>
-          <InlineStack gap="200" blockAlign="center">
-            <Text variant="headingMd" as="h3">{periodLabel(p.start, p.end)}</Text>
+          <InlineStack gap="300" blockAlign="center">
+            <BlockStack gap="050">
+              {['MTL', 'NON_MTL'].map(a => (
+                <div key={a} style={{ display: 'flex', gap: 8, alignItems: 'baseline' }}>
+                  <span style={{ fontSize: 12, color: '#6d7175', width: 64 }}>{AREA_LABEL[a]}</span>
+                  <Text variant="headingMd" as="h3">{periodLabel(p.areas[a].start, p.areas[a].end)}</Text>
+                </div>
+              ))}
+            </BlockStack>
             {p.inProgress && <Badge tone="attention">In progress</Badge>}
           </InlineStack>
           <InlineStack gap="300" blockAlign="center">
             {p.calculatedAt && <Text tone="subdued" variant="bodySm">Calculated {fmtDateTime(p.calculatedAt)}</Text>}
-            <Button size="slim" onClick={() => onRecalc(p.start)} loading={busy} disabled={busy}>
+            {p.partly && <Text tone="subdued" variant="bodySm">Partly calculated</Text>}
+            <Button size="slim" onClick={() => onRecalc(p)} loading={busy} disabled={busy}>
               {p.calculatedAt ? 'Recalculate' : 'Calculate'}
             </Button>
           </InlineStack>
         </InlineStack>
 
-        {!p.calculatedAt ? (
+        {!shown ? (
           <Text tone="subdued">Not calculated yet.</Text>
         ) : p.rows.length === 0 ? (
           <Text tone="subdued">No data for this period.</Text>
@@ -74,7 +93,7 @@ function PeriodCard({ p, onRecalc, busy }) {
                   <th style={TH}>Head Count</th>
                   <th style={TH}>Net sales</th>
                   <th style={TH}>Labor %</th>
-                  <th style={TH}>SPLH</th>
+                  <th style={TH}>Quarter %</th>
                 </tr>
               </thead>
               <tbody>
@@ -86,7 +105,7 @@ function PeriodCard({ p, onRecalc, busy }) {
                     <td style={TD}><HeadCount staff={r.staff} /></td>
                     <td style={TD}>{fmtMoney(r.netSales)}</td>
                     <td style={{ ...TD, fontWeight: 600 }}>{fmtPct(r.laborPct)}</td>
-                    <td style={TD}>{fmtMoney2(r.splh)}</td>
+                    <td style={TD}><QuarterValue quarter={quarter} pick={(q) => q.byLocation[r.location]} /></td>
                   </tr>
                 ))}
                 {p.total && (
@@ -97,7 +116,7 @@ function PeriodCard({ p, onRecalc, busy }) {
                     <td style={{ ...TD, fontWeight: 700 }}><HeadCount staff={p.total.staff} /></td>
                     <td style={{ ...TD, fontWeight: 700 }}>{fmtMoney(p.total.netSales)}</td>
                     <td style={{ ...TD, fontWeight: 700 }}>{fmtPct(p.total.laborPct)}</td>
-                    <td style={{ ...TD, fontWeight: 700 }}>{fmtMoney2(p.total.splh)}</td>
+                    <td style={{ ...TD, fontWeight: 700 }}><QuarterValue quarter={quarter} pick={(q) => q.total} /></td>
                   </tr>
                 )}
               </tbody>
@@ -105,7 +124,7 @@ function PeriodCard({ p, onRecalc, busy }) {
           </div>
         )}
 
-        {p.calculatedAt && (unpaid > 0 || d.unassignedHours > 0 || (d.warnings || []).length > 0) && (
+        {shown && (unpaid > 0 || d.unassignedHours > 0 || (d.warnings || []).length > 0) && (
           <BlockStack gap="100">
             {unpaid > 0 && (
               <Text variant="bodySm" tone="caution">
@@ -115,7 +134,7 @@ function PeriodCard({ p, onRecalc, busy }) {
             {d.unassignedHours > 0 && (
               <Text variant="bodySm" tone="caution">
                 {fmtHours(d.unassignedHours)} h ({fmtMoney(d.unassignedCost)}) could not be given to a store — no store in the job, the time clock or the employee&apos;s Branch
-                {(d.unassignedUsers || []).length > 0 && `: ${d.unassignedUsers.map(u => `${u.name || u.userId} (${fmtHours(u.hours)} h)`).join(', ')}`}.
+                {(d.unassignedUsers || []).length > 0 && `: ${d.unassignedUsers.map(u => `${u.name || u.userId} (${fmtHours(u.hours)} h, ${AREA_LABEL[u.area]} dates)`).join(', ')}`}.
               </Text>
             )}
             {(d.warnings || []).map((w, i) => <Text key={i} variant="bodySm" tone="critical">{w}</Text>)}
@@ -134,24 +153,25 @@ function LaborEfficiency() {
   const [busy, setBusy] = useState(null); // period start being recalculated
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [form, setForm] = useState({ mtlAnchor: '', nonMtlAnchor: '', factor: '' });
-  // Two pay-period areas (2026-12-21, Hera): MTL stores / the others, each
-  // with its own period start date — one list per area.
-  const [area, setArea] = useState('MTL');
+
   const [saving, setSaving] = useState(false);
   const [settingsError, setSettingsError] = useState('');
 
   const load = useCallback(async () => {
     try {
-      setData(await api('GET', `/api/labor/periods?area=${area}&count=${count}`));
+      setData(await api('GET', `/api/labor/overview?count=${count}`));
     } catch (e) { setError(e.message); }
-  }, [count, area]);
+  }, [count]);
   useEffect(() => { load(); }, [load]);
 
-  const recalc = async (start) => {
-    setBusy(start);
+  // A card = one period of each area: recalculate both.
+  const recalc = async (card) => {
+    setBusy(card.index);
     setError('');
     try {
-      await api('POST', '/api/labor/recalc', { start, area });
+      for (const a of ['MTL', 'NON_MTL']) {
+        await api('POST', '/api/labor/recalc', { start: card.areas[a].start, area: a });
+      }
       await load();
     } catch (e) { setError(e.message); } finally { setBusy(null); }
   };
@@ -184,30 +204,14 @@ function LaborEfficiency() {
       <BlockStack gap="400">
         {error && <Banner tone="critical" onDismiss={() => setError('')}>{error}</Banner>}
         <Text tone="subdued" variant="bodySm">
-          {METRIC_HELP}. Labor cost = Connecteam wages{data && data.settings.factor !== 1 ? ` × ${data.settings.factor}` : ''}. Net sales = POS sales of the store (online not included). HQ is not included.
+          {METRIC_HELP}. {QUARTER_HELP}. Labor cost = Connecteam wages{data && data.settings.factor !== 1 ? ` × ${data.settings.factor}` : ''}. Net sales = POS sales of the store (online not included). HQ is not included. MTL stores and the other stores have their own pay periods; each card shows both date ranges.
         </Text>
-        <div style={{ display: 'flex', gap: 6 }}>
-          {[{ id: 'MTL', label: 'MTL Area' }, { id: 'NON_MTL', label: 'Non-MTL' }].map(t => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => { if (t.id !== area) { setData(null); setArea(t.id); } }}
-              style={{
-                border: 'none', borderRadius: 8, padding: '6px 14px', fontSize: 14, cursor: 'pointer',
-                fontWeight: t.id === area ? 650 : 500,
-                background: t.id === area ? '#303030' : '#e3e3e3', color: t.id === area ? '#fff' : '#303030',
-              }}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
         {!data ? (
           <InlineStack align="center"><Spinner /></InlineStack>
         ) : (
           <>
-            {data.periods.map(p => (
-              <PeriodCard key={p.start} p={p} onRecalc={recalc} busy={busy === p.start} />
+            {data.cards.map(p => (
+              <PeriodCard key={p.index} p={p} quarter={data.quarter} onRecalc={recalc} busy={busy === p.index} />
             ))}
             <InlineStack align="center">
               <Button onClick={() => setCount(c => c + 6)}>Show earlier periods</Button>
