@@ -1,10 +1,11 @@
 // Operation › Labor Efficiency (2026-12-18, Hera — claude/LABOR_EFFICIENCY_SPEC.md).
 // Mounted at /api/labor.
 //
-//   GET  /settings                → { anchorDate, factor }
-//   PUT  /settings { anchorDate, factor }
-//   GET  /periods?count=6         → current period + earlier ones (newest first), every store
-//   POST /recalc { start }        → calculate that period now (Connecteam + Shopify), then return it
+//   GET  /settings                → { mtlAnchor, nonMtlAnchor, factor }
+//   PUT  /settings { mtlAnchor, nonMtlAnchor, factor }
+//   GET  /periods?area=MTL|NON_MTL&count=6 → the area's current period + earlier ones (newest first)
+//   POST /recalc { start, area }  → calculate that period of that area now (Connecteam + Shopify)
+//   (2026-12-21: two pay-period areas — MTL stores / the others — each with its own start date)
 //   POST /run                     → start the scheduled run now (background)
 //   GET  /store?location=MTL08    → the store's last two COMPLETE periods (Store page)
 const express = require('express');
@@ -24,7 +25,8 @@ router.put('/settings', async (req, res) => {
 router.get('/periods', async (req, res) => {
   try {
     const count = Math.max(1, Math.min(60, parseInt(req.query.count, 10) || 6));
-    res.json(await L.listPeriods({ count }));
+    const area = L.AREAS.includes(req.query.area) ? req.query.area : 'MTL';
+    res.json(await L.listPeriods({ area, count }));
   } catch (e) { fail(res, e); }
 });
 
@@ -32,11 +34,12 @@ router.post('/recalc', async (req, res) => {
   try {
     const start = String((req.body || {}).start || '');
     if (!L.isIsoDate(start)) return res.status(400).json({ error: 'Missing period start.' });
-    const { anchorDate } = await L.getSettings();
+    const area = L.AREAS.includes((req.body || {}).area) ? req.body.area : 'MTL';
+    const anchorDate = L.anchorFor(await L.getSettings(), area);
     if (L.periodStartFor(start, anchorDate) !== start) return res.status(400).json({ error: 'That date is not the start of a period.' });
     if (start > L.todayToronto()) return res.status(400).json({ error: 'That period has not started yet.' });
     if (!process.env.CONNECTEAM_API_KEY) return res.status(500).json({ error: 'CONNECTEAM_API_KEY is not set on the server.' });
-    await L.computePeriod(start);
+    await L.computePeriod(start, area);
     res.json({ ok: true });
   } catch (e) { fail(res, e); }
 });

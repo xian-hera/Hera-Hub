@@ -2,6 +2,8 @@
 // Every store, per two-week period (newest first, the current one in
 // progress): Labor cost (Connecteam wages × factor), Hours, Net sales (POS),
 // Labor % and SPLH. Settings: period start date + factor.
+// 2026-12-21: two pay-period areas — MTL Area / Non-MTL tabs, each with its
+// own period start date (Settings).
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   Page, Card, BlockStack, InlineStack, Text, Button, Banner, Spinner, Badge, Modal, TextField, Tooltip,
@@ -131,28 +133,35 @@ function LaborEfficiency() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(null); // period start being recalculated
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [form, setForm] = useState({ anchorDate: '', factor: '' });
+  const [form, setForm] = useState({ mtlAnchor: '', nonMtlAnchor: '', factor: '' });
+  // Two pay-period areas (2026-12-21, Hera): MTL stores / the others, each
+  // with its own period start date — one list per area.
+  const [area, setArea] = useState('MTL');
   const [saving, setSaving] = useState(false);
   const [settingsError, setSettingsError] = useState('');
 
   const load = useCallback(async () => {
     try {
-      setData(await api('GET', `/api/labor/periods?count=${count}`));
+      setData(await api('GET', `/api/labor/periods?area=${area}&count=${count}`));
     } catch (e) { setError(e.message); }
-  }, [count]);
+  }, [count, area]);
   useEffect(() => { load(); }, [load]);
 
   const recalc = async (start) => {
     setBusy(start);
     setError('');
     try {
-      await api('POST', '/api/labor/recalc', { start });
+      await api('POST', '/api/labor/recalc', { start, area });
       await load();
     } catch (e) { setError(e.message); } finally { setBusy(null); }
   };
 
   const openSettings = () => {
-    setForm({ anchorDate: data?.settings?.anchorDate || '', factor: String(data?.settings?.factor ?? 1) });
+    setForm({
+      mtlAnchor: data?.settings?.mtlAnchor || '',
+      nonMtlAnchor: data?.settings?.nonMtlAnchor || '',
+      factor: String(data?.settings?.factor ?? 1),
+    });
     setSettingsError('');
     setSettingsOpen(true);
   };
@@ -160,7 +169,7 @@ function LaborEfficiency() {
     setSaving(true);
     setSettingsError('');
     try {
-      await api('PUT', '/api/labor/settings', { anchorDate: form.anchorDate, factor: Number(form.factor) });
+      await api('PUT', '/api/labor/settings', { mtlAnchor: form.mtlAnchor, nonMtlAnchor: form.nonMtlAnchor, factor: Number(form.factor) });
       setSettingsOpen(false);
       await load();
     } catch (e) { setSettingsError(e.message); } finally { setSaving(false); }
@@ -177,6 +186,22 @@ function LaborEfficiency() {
         <Text tone="subdued" variant="bodySm">
           {METRIC_HELP}. Labor cost = Connecteam wages{data && data.settings.factor !== 1 ? ` × ${data.settings.factor}` : ''}. Net sales = POS sales of the store (online not included). HQ is not included.
         </Text>
+        <div style={{ display: 'flex', gap: 6 }}>
+          {[{ id: 'MTL', label: 'MTL Area' }, { id: 'NON_MTL', label: 'Non-MTL' }].map(t => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => { if (t.id !== area) { setData(null); setArea(t.id); } }}
+              style={{
+                border: 'none', borderRadius: 8, padding: '6px 14px', fontSize: 14, cursor: 'pointer',
+                fontWeight: t.id === area ? 650 : 500,
+                background: t.id === area ? '#303030' : '#e3e3e3', color: t.id === area ? '#fff' : '#303030',
+              }}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
         {!data ? (
           <InlineStack align="center"><Spinner /></InlineStack>
         ) : (
@@ -202,11 +227,19 @@ function LaborEfficiency() {
           <BlockStack gap="300">
             {settingsError && <Banner tone="critical">{settingsError}</Banner>}
             <TextField
-              label="Period start date"
+              label="MTL Area — period start date"
               type="date"
-              value={form.anchorDate}
-              onChange={(v) => setForm(f => ({ ...f, anchorDate: v }))}
-              helpText="The first day of any two-week pay period. Periods repeat every 14 days from it."
+              value={form.mtlAnchor}
+              onChange={(v) => setForm(f => ({ ...f, mtlAnchor: v }))}
+              helpText="Stores whose name starts with MTL. The first day of any two-week pay period; periods repeat every 14 days from it."
+              autoComplete="off"
+            />
+            <TextField
+              label="Non-MTL — period start date"
+              type="date"
+              value={form.nonMtlAnchor}
+              onChange={(v) => setForm(f => ({ ...f, nonMtlAnchor: v }))}
+              helpText="Every other store (OTT, QC, CAL, EDM…)."
               autoComplete="off"
             />
             <TextField
@@ -219,7 +252,7 @@ function LaborEfficiency() {
               autoComplete="off"
             />
             <Text variant="bodySm" tone="subdued">
-              After changing the start date, periods are recalculated tonight, or press Calculate on a period.
+              After changing a start date, periods are recalculated tonight, or press Calculate on a period.
             </Text>
           </BlockStack>
         </Modal.Section>

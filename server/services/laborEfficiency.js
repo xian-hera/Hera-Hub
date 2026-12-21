@@ -7,6 +7,9 @@
 //   Labor %    = Labor cost ÷ Net sales      (lower is better)
 //   SPLH       = Net sales ÷ paid hours      (sales per labor hour, higher is better)
 // HQ is left out. Online sales are not given to any store.
+// Two pay-period areas (2026-12-21, Hera): stores MTL… follow the "MTL Area"
+// start date, every other store the "Non-MTL" one; each area is calculated
+// and listed on its own (labor_area_runs).
 //
 // Wage cost comes from the Connecteam timesheet of every time clock
 // (payItems[].totalPay — overtime etc. already applied by Connecteam). Each
@@ -27,6 +30,11 @@ const { getSetting, setSetting } = require('./productData');
 const TIMEZONE = 'America/Toronto';
 const SETTINGS_KEY = 'labor_settings';
 const DEFAULT_SETTINGS = { anchorDate: '2026-12-21', factor: 1 };
+// Two pay-period areas (2026-12-21, Hera): stores whose name starts with MTL
+// use the "MTL Area" period start date, every other store the "Non-MTL" one.
+const AREAS = ['MTL', 'NON_MTL'];
+const areaOf = (loc) => (/^MTL/i.test(String(loc || '').trim()) ? 'MTL' : 'NON_MTL');
+const isMtlArea = (area) => area === 'MTL';
 const PERIOD_DAYS = 14;
 const HQ = 'HQ';
 const UNASSIGNED = '(unassigned)';
@@ -50,19 +58,24 @@ function periodStartFor(day, anchor) {
 const periodEndOf = (start) => addDays(start, PERIOD_DAYS - 1);
 
 // ─── Settings ────────────────────────────────────────────────────────────────
+// { mtlAnchor, nonMtlAnchor, factor }. Before 2026-12-21 there was one
+// anchorDate for every store: it is the default for both areas.
 async function getSettings() {
   const v = (await getSetting(SETTINGS_KEY, {})) || {};
   const factor = Number(v.factor);
+  const legacy = isIsoDate(v.anchorDate) ? v.anchorDate : DEFAULT_SETTINGS.anchorDate;
   return {
-    anchorDate: isIsoDate(v.anchorDate) ? v.anchorDate : DEFAULT_SETTINGS.anchorDate,
+    mtlAnchor: isIsoDate(v.mtlAnchor) ? v.mtlAnchor : legacy,
+    nonMtlAnchor: isIsoDate(v.nonMtlAnchor) ? v.nonMtlAnchor : legacy,
     factor: Number.isFinite(factor) && factor > 0 ? factor : DEFAULT_SETTINGS.factor,
   };
 }
-async function saveSettings({ anchorDate, factor }) {
-  if (!isIsoDate(anchorDate)) throw Object.assign(new Error('Choose a valid period start date.'), { status: 400 });
+const anchorFor = (settings, area) => (isMtlArea(area) ? settings.mtlAnchor : settings.nonMtlAnchor);
+async function saveSettings({ mtlAnchor, nonMtlAnchor, factor }) {
+  if (!isIsoDate(mtlAnchor) || !isIsoDate(nonMtlAnchor)) throw Object.assign(new Error('Choose a valid period start date for both areas.'), { status: 400 });
   const f = Number(factor);
   if (!Number.isFinite(f) || f < 0.5 || f > 3) throw Object.assign(new Error('The factor must be between 0.5 and 3.'), { status: 400 });
-  await setSetting(SETTINGS_KEY, { anchorDate, factor: Math.round(f * 10000) / 10000 });
+  await setSetting(SETTINGS_KEY, { mtlAnchor, nonMtlAnchor, factor: Math.round(f * 10000) / 10000 });
   return getSettings();
 }
 
@@ -309,8 +322,10 @@ function computeLabor({ timesheets, jobs, payRates, employees }) {
   return { stores, diag };
 }
 
-// Calculate one period and save it. Returns the run row.
-async function computePeriod(periodStart) {
+// Calculate one period of one area (MTL / NON_MTL) and save it: only the
+// area's stores are written. Returns the run row.
+async function computePeriod(periodStart, area = 'MTL') {
+  if (!AREAS.includes(area)) throw Object.assign(new Error('Unknown area.'), { status: 400 });
   const start = periodStart;
   const end = periodEndOf(start);
   const today = todayToronto();
@@ -330,14 +345,15 @@ async function computePeriod(periodStart) {
   const sales = await posNetSales(start, end);
   const { stores, diag } = computeLabor({ timesheets, jobs, payRates, employees });
 
-  const names = new Set([...sales.keys(), ...stores.keys()]);
+  const names = new Set([...sales.keys(), ...stores.keys()].filter(loc => areaOf(loc) === area));
   names.delete(HQ);
   names.delete(UNASSIGNED);
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    await client.query('DELETE FROM labor_period_rows WHERE period_start = $1', [start]);
+    // only this area's stores (the other area may share the same start date)
+    await client.query(`DELETE FROM labor_period_rows WHERE period_start = $1 AND (UPPER(location) LIKE 'MTL%') = $2`, [start, isMtlArea(area)]);
     for (const loc of names) {
       const b = stores.get(loc) || { wage: 0, hours: 0, unpaidHours: 0, users: new Set() };
       // Head Count: distinct employees who worked / were paid here (names from Employee Cap)
@@ -355,12 +371,12 @@ async function computePeriod(periodStart) {
       timeClocks: clocks.map(c => ({ name: c.name, store: storeCodeFrom(c.name), archived: c.isArchived })),
     };
     const run = await client.query(
-      `INSERT INTO labor_period_runs (period_start, period_end, is_complete, computed_at, diagnostics)
-       VALUES ($1, $2, $3, NOW(), $4)
-       ON CONFLICT (period_start) DO UPDATE SET period_end = EXCLUDED.period_end, is_complete = EXCLUDED.is_complete,
+      `INSERT INTO labor_area_runs (area, period_start, period_end, is_complete, computed_at, diagnostics)
+       VALUES ($5, $1, $2, $3, NOW(), $4)
+       ON CONFLICT (area, period_start) DO UPDATE SET period_end = EXCLUDED.period_end, is_complete = EXCLUDED.is_complete,
          computed_at = NOW(), diagnostics = EXCLUDED.diagnostics
        RETURNING *`,
-      [start, end, end < today, JSON.stringify(diagnostics)]
+      [start, end, end < today, JSON.stringify(diagnostics), area]
     );
     await client.query('COMMIT');
     return run.rows[0];
@@ -383,19 +399,23 @@ async function runScheduled(label = 'run') {
   running = (async () => {
     try {
       if (!process.env.CONNECTEAM_API_KEY) { console.log('[labor] no CONNECTEAM_API_KEY — skipped'); return; }
-      const { anchorDate } = await getSettings();
-      const cur = periodStartFor(todayToronto(), anchorDate);
-      const starts = [cur, addDays(cur, -PERIOD_DAYS), addDays(cur, -2 * PERIOD_DAYS)];
-      const have = new Set((await pool.query(`SELECT to_char(period_start, 'YYYY-MM-DD') AS s FROM labor_period_runs`)).rows.map(r => r.s));
-      let added = 0;
-      for (let k = 3; k <= BACKFILL_PERIODS && added < BACKFILL_PER_RUN; k++) {
-        const s = addDays(cur, -k * PERIOD_DAYS);
-        if (!have.has(s)) { starts.push(s); added += 1; }
+      const settings = await getSettings();
+      for (const area of AREAS) {
+        const cur = periodStartFor(todayToronto(), anchorFor(settings, area));
+        const starts = [cur, addDays(cur, -PERIOD_DAYS), addDays(cur, -2 * PERIOD_DAYS)];
+        const have = new Set((await pool.query(
+          `SELECT to_char(period_start, 'YYYY-MM-DD') AS s FROM labor_area_runs WHERE area = $1`, [area]
+        )).rows.map(r => r.s));
+        let added = 0;
+        for (let k = 3; k <= BACKFILL_PERIODS && added < BACKFILL_PER_RUN; k++) {
+          const s = addDays(cur, -k * PERIOD_DAYS);
+          if (!have.has(s)) { starts.push(s); added += 1; }
+        }
+        for (const s of starts) {
+          try { await computePeriod(s, area); } catch (e) { console.error(`[labor] ${label}: ${area} period ${s} failed:`, e.message); }
+        }
+        console.log(`[labor] ${label}: ${area} ${starts.length} period(s) calculated`);
       }
-      for (const s of starts) {
-        try { await computePeriod(s); } catch (e) { console.error(`[labor] ${label}: period ${s} failed:`, e.message); }
-      }
-      console.log(`[labor] ${label}: ${starts.length} period(s) calculated`);
     } finally {
       running = null;
     }
@@ -423,9 +443,14 @@ function metrics(row, factor) {
   };
 }
 
-// Periods (newest first), aligned to the anchor, `count` of them starting with the current one.
-async function listPeriods({ count = 6, location = null, completeOnly = false } = {}) {
-  const { anchorDate, factor } = await getSettings();
+// Periods of one area (newest first), aligned to the area's start date,
+// `count` of them starting with the current one. With a location, its area.
+async function listPeriods({ area = 'MTL', count = 6, location = null, completeOnly = false } = {}) {
+  const settings = await getSettings();
+  const { factor } = settings;
+  if (location) area = areaOf(location);
+  if (!AREAS.includes(area)) area = 'MTL';
+  const anchorDate = anchorFor(settings, area);
   const today = todayToronto();
   let s = periodStartFor(today, anchorDate);
   if (completeOnly) s = addDays(s, -PERIOD_DAYS);
@@ -433,15 +458,16 @@ async function listPeriods({ count = 6, location = null, completeOnly = false } 
   for (let i = 0; i < count; i++) starts.push(addDays(s, -i * PERIOD_DAYS));
   const runs = (await pool.query(
     `SELECT to_char(period_start, 'YYYY-MM-DD') AS period_start, is_complete, computed_at, diagnostics
-     FROM labor_period_runs WHERE period_start = ANY($1::date[])`, [starts]
+     FROM labor_area_runs WHERE area = $2 AND period_start = ANY($1::date[])`, [starts, area]
   )).rows;
   const rows = (await pool.query(
     `SELECT to_char(period_start, 'YYYY-MM-DD') AS period_start, location, wage_cost, hours, net_sales, unpaid_hours, staff
      FROM labor_period_rows WHERE period_start = ANY($1::date[]) ${location ? 'AND location = $2' : ''}
      ORDER BY location`, location ? [starts, location] : [starts]
-  )).rows;
+  )).rows.filter(r => areaOf(r.location) === area);
   return {
-    settings: { anchorDate, factor },
+    area,
+    settings,
     today,
     periods: starts.map(st => {
       const run = runs.find(r => r.period_start === st) || null;
@@ -471,5 +497,6 @@ async function listPeriods({ count = 6, location = null, completeOnly = false } 
 
 module.exports = {
   TIMEZONE, PERIOD_DAYS, isIsoDate, addDays, periodStartFor, periodEndOf, todayToronto,
+  AREAS, areaOf, anchorFor,
   getSettings, saveSettings, storeCodeFrom, computeLabor, computePeriod, runScheduled, listPeriods,
 };
